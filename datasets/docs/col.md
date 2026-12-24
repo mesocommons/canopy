@@ -14,8 +14,8 @@ CoL is currently **not used** as a publication or extinction authority in fused 
 ## 2) Data flow (what matters)
 
 ### Extracts from source
-From `NameUsage.tsv`, `Distribution.tsv`, `VernacularName.tsv`, and `reference.json`:
-- normalized taxonomy core and status fields
+From `NameUsage.tsv`, `Distribution.tsv`, `VernacularName.tsv`, and `reference.jsonl` (`reference.json` on older releases):
+- accepted and provisionally accepted Base usages only, including the Plantae/Fungi roots; newer exports also populate kingdom on synonyms, so kingdom alone is insufficient
 - higher-rank context columns
 - external IDs parsed from `col:link`
 - distribution arrays from tdwg/iso/text gazetteers

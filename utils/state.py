@@ -46,7 +46,7 @@ def update_source_state(source: dict, stage: str | None = None):
 	# Build merged source payload starting from previous known values
 	merged = dict(existing)
 	# Keep lightweight stable fields only to avoid runtime-only noise
-	for key in ['url', 'citation', 'latest_download', 'timestamp_download', 'timestamp_remote', 'timestamp_local', 'latest_processed', 'timestamp_processed']:
+	for key in ['url', 'citation', 'clb_dataset_key', 'latest_download', 'timestamp_download', 'timestamp_remote', 'timestamp_local', 'latest_processed', 'timestamp_processed']:
 		# Overlay field when caller provided a concrete value
 		if source.get(key) is not None: merged[key] = source.get(key)
 	# Stamp per-source update time for incremental debugging

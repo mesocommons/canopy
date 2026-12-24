@@ -26,16 +26,18 @@ def find_hybrids(db: duckdb.DuckDBPyConnection, source: dict):
 	# Always add column
 	db.execute(f"""ALTER TABLE {source['name']} ADD COLUMN IF NOT EXISTS hybrid BOOLEAN;""")
 	# Check for x symbols first
-	name = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'name_clean' ").fetchone() is not None
+	columns = db.table(source['name']).columns
+	# Check for the cleaned name before applying text rules
+	name = 'name_clean' in columns
 	if name: db.execute(f"""UPDATE {source['name']} SET hybrid = CONTAINS(name_clean, '×') WHERE COALESCE(hybrid, FALSE) = FALSE;""")
 	# Check by name/rank
-	rank = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'rank_raw' ").fetchone() is not None
+	rank = 'rank_raw' in columns
 	if rank:
 		db.execute(f"""
 			UPDATE {source['name']} SET hybrid = (starts_with(rank_raw, 'notho') OR rank_raw IN ('genushybrid', 'hybrid', 'infrahybrid','subhybr.','grex','[infragen.grex]','infragen.grex','grex_sect.'))
 			WHERE COALESCE(hybrid, FALSE) = FALSE;
 		""")
-	count = db.execute(f"SELECT count(*) FROM {source['name']} WHERE hybrid").fetchone()[0]
+	count = db.execute(f"SELECT count(*) FROM {source['name']} WHERE hybrid").fetchall()[0][0]
 	if count > 0: mesologger.info(f"Found {count:,} hybrids in {source['name']}")
 	# Note position of ×
 	db.execute(f"""
@@ -98,7 +100,7 @@ def name_cleanup(db: duckdb.DuckDBPyConnection, source: dict):
 		RETURNING 1;
 	""").fetchdf()
 	if len(rows) > 0: mesologger.info(f"Cleaned {len(rows):,} entries with multiple/leading/trailing spaces in {source['name']}")
-	delete_count = db.execute(f"""SELECT COUNT(*) FROM {source['name']} WHERE name_clean = '';""").fetchone()[0]
+	delete_count = db.execute(f"""SELECT COUNT(*) FROM {source['name']} WHERE name_clean = '';""").fetchall()[0][0]
 	if delete_count > 0: 
 		db.execute(f"DELETE FROM {source['name']} WHERE name_clean = '';")
 		mesologger.info(f"Deleted {delete_count:,} entries with empty {source['name']} name")
@@ -173,7 +175,7 @@ def build_rank_and_status(db: duckdb.DuckDBPyConnection, source: dict):
 	""")
 	if settings.VERBOSE: db.sql(f"SELECT DISTINCT rank_clean, list_distinct(list(rank_raw)), COUNT(rank_clean) FROM {source['name']} GROUP BY rank_clean ORDER BY COUNT(rank_clean) DESC").show(max_rows=75)	
 	# Also build status, if we have a column
-	if db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'status_raw'").fetchone() is not None:
+	if 'status_raw' in db.table(source['name']).columns:
 		db.execute(f"""
 			ALTER TABLE {source['name']} ADD COLUMN IF NOT EXISTS status_clean VARCHAR;
 			UPDATE {source['name']} AS s SET status_clean = CASE
@@ -198,7 +200,7 @@ def build_rank_and_status(db: duckdb.DuckDBPyConnection, source: dict):
 			ALTER TABLE {source['name']} ADD COLUMN IF NOT EXISTS accepted BOOLEAN;
 			UPDATE {source['name']} SET synonym = (status_clean = 'synonym'), accepted = (status_clean = 'accepted')
 		""")
-		count = db.execute(f"""SELECT sum(accepted), sum(synonym), COUNT(*) FILTER (WHERE status_clean = 'problematic'), COUNT(*) FILTER (WHERE status_clean = 'edgecase') FROM {source['name']}""").fetchone()
+		count = db.execute(f"""SELECT sum(accepted), sum(synonym), COUNT(*) FILTER (WHERE status_clean = 'problematic'), COUNT(*) FILTER (WHERE status_clean = 'edgecase') FROM {source['name']}""").fetchall()[0]
 		if count: mesologger.info(f"{int(count[0] or 0):,} accepted, {int(count[1] or 0):,} synonymic, {int(count[2] or 0):,} problematic taxons in {source['name']}, with {int(count[3] or 0):,} edge-cases")
 		if settings.VERBOSE: db.sql(f"SELECT DISTINCT status_clean, list_distinct(list(status_raw)), COUNT(status_clean) FROM {source['name']} GROUP BY status_clean ORDER BY COUNT(status_clean) DESC").show(max_rows=75)	
 
@@ -206,21 +208,14 @@ def build_rank_and_status(db: duckdb.DuckDBPyConnection, source: dict):
 def validate(db: duckdb.DuckDBPyConnection, source: dict):
 	# Check if we have any names with more than 3 words left
 	columns = "id_raw, name_clean"
-	# Add name_raw only if it exists
-	has_name_raw = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'name_raw'").fetchone() is not None
-	if has_name_raw: columns += ", name_raw"
-	# Add author_raw only if it exists
-	has_author = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'author_raw'").fetchone() is not None
-	if has_author: columns += ", author_raw"
-	# Add hybrid only if it exists
-	hybrid = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'hybrid'").fetchone() is not None
-	if hybrid: columns += ", hybrid"
-	# Tropicos doesn't have any ranks
-	ranks = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'rank_raw'").fetchone() is not None
-	if ranks: columns += ", rank_raw, rank_clean"
-	# See if it'd cause some issues
-	accepted = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{source['name']}' AND column_name = 'accepted'").fetchone() is not None
-	if accepted: columns += ", accepted"
+	# Inspect optional fields once without leaving an open DuckDB result
+	available = db.table(source['name']).columns
+	# Show only diagnostics supported by this dataset
+	for field in ('name_raw', 'author_raw', 'hybrid', 'rank_raw', 'rank_clean', 'accepted'):
+		# Include the original identifier context when reporting unusual names
+		if field in available: columns += f", {field}"
+	# Tropicos has no rank to use for the cultivar exclusion
+	ranks = 'rank_clean' in available
 	# Check for more than trinomial
 	result = db.sql(f"""SELECT {columns} FROM {source['name']} WHERE array_length(regexp_split_to_array(trim(name_clean), '\\s+')) > 3 {" AND rank_clean != 'cultivar'" if ranks else ''};""")
 	rows = result.fetchdf()
@@ -245,7 +240,7 @@ def write_to_disc(db: duckdb.DuckDBPyConnection, source: dict, dir = PROCESSED_D
 	# Set our default filename
 	if not filename: filename = f"{ source['name'] }.{ source['timestamp_download'] }"
 	# Get number of rows
-	rows = db.sql(f"SELECT COUNT(*) FROM {source['name']}").fetchone()[0]
+	rows = db.sql(f"SELECT COUNT(*) FROM {source['name']}").fetchall()[0][0]
 	# Build canonical output path for local or S3 parquet writes
 	output_path = storage.parquet_url(os.path.join(dir, f"{ filename }.parquet"))
 	# Configure DuckDB S3 settings when writing to object storage
@@ -301,7 +296,7 @@ def coldp_vernacular(vernacular_tsv, db: duckdb.DuckDBPyConnection, source: dict
 		WHERE {target}.id_raw = aggregated.id_raw;
 	""")
 	# Report vernacular coverage for this source
-	count = db.execute(f"SELECT COUNT(*) FROM {target} WHERE vernacular IS NOT NULL AND len(vernacular) > 0").fetchone()[0]
+	count = db.execute(f"SELECT COUNT(*) FROM {target} WHERE vernacular IS NOT NULL AND len(vernacular) > 0").fetchall()[0][0]
 	# Log the number of usages with vernacular values
 	mesologger.info(f"Added vernacular names to {count:,} {target} entries")
 

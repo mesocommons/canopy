@@ -56,6 +56,35 @@ async def update_col(session):
 	# Return the source dict containing processing outcomes
 	return source
 
+# Enrich both ColDP sources from the same native and regional distribution data
+def add_coldp_distributions(archive, db, target):
+	# New releases mix numeric area identifiers and text codes
+	distribution_tsv = db.read_csv(archive.open('Distribution.tsv'), parallel=True, null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:areaID': 'VARCHAR', 'col:taxonID': 'VARCHAR'})
+	# Materialize once for text resolution and habitat aggregation
+	db.execute('CREATE TEMP TABLE col_distribution AS SELECT * FROM distribution_tsv')
+	# Build the small normalized name lookup before resolving free text
+	db.execute('CREATE TEMP TABLE col_name_lookup(normalized_name VARCHAR, location_code VARCHAR)')
+	# Store unique geographic names with the most specific useful codes
+	db.executemany('INSERT INTO col_name_lookup VALUES (?, ?)', list(build_wgsrpd_name_lookup().items()))
+	# Resolve text areas to the same codes used by the other sources
+	create_col_area_lookup(db, target)
+	# Keep native status distinct from general presence
+	apply_col_habitats(db, target)
+	# Report mapped coverage rather than raw distribution counts
+	native, regions = db.execute(f'SELECT count(native_to), count(regions) FROM {target}').fetchall()[0]
+	mesologger.info(f'Added native habitats to {native:,} and regions to {regions:,} {target} usages')
+
+# Keep the reference schema explicit even when sparse DOI records occur late in the file
+def coldp_references(archive, db):
+	# Earlier releases used a JSON array rather than JSON Lines
+	filename = 'reference.jsonl' if 'reference.jsonl' in archive.namelist() else 'reference.json'
+	# Project only the fields consumed by publication and year extraction
+	return db.read_json(archive.open(filename), columns={
+		'id': 'VARCHAR', 'issued': 'STRUCT("date-parts" BIGINT[][], literal VARCHAR)',
+		'title': 'VARCHAR', 'container-title': 'VARCHAR', 'DOI': 'VARCHAR',
+	})
+
+# Keep Base scoped to accepted usages even when newer exports give synonyms a kingdom
 def process_col(source: dict):
 	# Resolve local source path (already ensured by fetch in S3 mode)
 	source_path = source.get('local_path') or f"{SRC_DIR}/{source['latest_download']}"
@@ -65,21 +94,10 @@ def process_col(source: dict):
 		db.execute(f"SET temp_directory = '{TMP_DIR}'")
 		# Load TSVs — quotechar='\0' disables quoting (CoL fields contain unescaped quotes)
 		# Force mixed-form authorship year column to VARCHAR to avoid BIGINT inference/binder failures
-		name_tsv = db.read_csv(zip.open('NameUsage.tsv'),parallel=True,null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:combinationAuthorshipYear': 'VARCHAR'})
+		name_tsv = db.read_csv(zip.open('NameUsage.tsv'),parallel=True,null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:ID': 'VARCHAR', 'col:parentID': 'VARCHAR', 'col:combinationAuthorshipYear': 'VARCHAR'})
 		vernacular_tsv = db.read_csv(zip.open('VernacularName.tsv'),parallel=True,null_padding=True, delimiter='\t', quotechar='\0')
-		# col:areaID forced to VARCHAR because mixed numeric/text values cause type detection failures
-		distribution_tsv = db.read_csv(zip.open('Distribution.tsv'),parallel=True,null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:areaID': 'VARCHAR'})
-		# Materialize distribution as temp table — queried multiple times across habitat strategies
-		db.execute("CREATE TEMP TABLE col_distribution AS SELECT * FROM distribution_tsv")
-		# reference.json only — read_csv chokes on the nested JSON structure
-		# Pin sparse fields so DuckDB sampling cannot drop optional keys like DOI
-		reference_json = db.read_json(zip.open('reference.json'),ignore_errors=True, columns={
-			'id': 'VARCHAR',
-			'issued': 'STRUCT("date-parts" BIGINT[][], literal VARCHAR)',
-			'title': 'VARCHAR',
-			'container-title': 'VARCHAR',
-			'DOI': 'VARCHAR',
-		})
+		# Load typed publication evidence from the matching release
+		reference_json = coldp_references(zip, db)
 		mesologger.info(f"""{source['name']} archive unzipped""")
 		db.execute(f"""
 			CREATE TABLE col AS SELECT
@@ -94,7 +112,7 @@ def process_col(source: dict):
 				-- 16 ranks, species ~544k dominant
 			 	"col:rank" AS rank_raw,
 				-- 2 kingdoms: plantae ~463k, fungi ~170k
-				lower("col:kingdom") AS kingdom,
+				lower(CASE WHEN "col:rank" = 'kingdom' THEN "col:scientificName" ELSE "col:kingdom" END) AS kingdom,
 				-- 22 phyla, ~99% populated
 				lower("col:phylum") AS phylum,
 				-- 6 subphyla, only ~3k rows populated
@@ -114,7 +132,7 @@ def process_col(source: dict):
 				-- ~22k distinct epithets, only ~52k populated (infraspecific taxa)
 				lower("col:species") AS species,
 				-- fallback year, reference.json year preferred
-			 	CAST(regexp_extract("col:combinationAuthorshipYear", '\\d{{4}}', 0) AS USMALLINT) AS year,
+				CAST(NULLIF(regexp_extract("col:combinationAuthorshipYear", '\\d{{4}}', 0), '') AS USMALLINT) AS year,
 				-- notho marks hybrids, ~9k rows
 			 	CAST ("col:notho" IS NOT NULL AS BOOLEAN) AS hybrid,
 				-- accepted or provisionally accepted
@@ -124,19 +142,12 @@ def process_col(source: dict):
 				-- external URLs: IPNI, Fungorum, Tropicos, WFO
 				"col:link" AS link_raw
 			FROM name_tsv n
-			WHERE lower("col:kingdom") IN ('plantae','fungi')
+			WHERE "col:status" IN ('accepted','provisionally accepted')
+			AND lower(CASE WHEN "col:rank" = 'kingdom' THEN "col:scientificName" ELSE "col:kingdom" END) IN ('plantae','fungi')
 		""")
-		mesologger.info(f"Loaded {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchone()[0]:,} plants & fungi from { source['name'] }")
-		# Build compact WGSRPD name lookup table once (small dictionary -> DuckDB)
-		wgsrpd_lookup = build_wgsrpd_name_lookup()
-		db.execute("CREATE TEMP TABLE col_name_lookup(normalized_name VARCHAR, location_code VARCHAR)")
-		db.executemany("INSERT INTO col_name_lookup VALUES (?, ?)", [(name, code) for name, code in wgsrpd_lookup.items()])
-		# Build mapped text-area lookup and apply habitat enrichment using option 3
-		create_col_area_lookup(db, 'col')
-		mesologger.warning(f"Resolved {db.execute('SELECT COUNT(*) FROM col_area_lookup').fetchone()[0]:,} CoL text areas to WGSRPD/ISO fallback codes")
-		apply_col_habitats(db, 'col')
-		mesologger.info(f"Added native habitats to {db.execute('SELECT COUNT(*) FROM ' + source['name'] + ' WHERE native_to IS NOT NULL;').fetchone()[0]:,} { source['name'] } rows")
-		mesologger.info(f"Added regions to {db.execute('SELECT COUNT(*) FROM ' + source['name'] + ' WHERE regions IS NOT NULL;').fetchone()[0]:,} { source['name'] } rows")
+		mesologger.info(f"Loaded {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchall()[0][0]:,} plants & fungi from { source['name'] }")
+		# Map Base and XR distribution records consistently
+		add_coldp_distributions(zip, db, 'col')
 		# Enrich from reference.json: year, publication name, BHL title ID
 		db.execute(f"""
 			ALTER TABLE col ADD COLUMN publication_short VARCHAR;
@@ -155,7 +166,7 @@ def process_col(source: dict):
 				bhl_title = NULLIF(REGEXP_EXTRACT(lower(r.DOI), 'bhl\\.title\\.(\\d+)', 1),'')
 			FROM name_tsv n JOIN reference_json r ON n."col:nameReferenceID" = r.id WHERE n."col:ID" = col.id_raw;
 		""")
-		mesologger.info(f"Added {db.execute('SELECT COUNT(publication_short) FROM ' + source['name']).fetchone()[0]:,} publications to { source['name'] }")
+		mesologger.info(f"Added {db.execute('SELECT COUNT(publication_short) FROM ' + source['name']).fetchall()[0][0]:,} publications to { source['name'] }")
 		# Add vernacular names from CoL VernacularName.tsv
 		coldp_vernacular(vernacular_tsv, db, source)
 		find_hybrids(db,source)
@@ -178,28 +189,28 @@ def external_col_ids(db: duckdb.DuckDBPyConnection, source: dict):
 		UPDATE col SET fungorum_id = REGEXP_EXTRACT(link_raw, '(?:https?://)?www\\.indexfungorum\\.org/Names/NamesRecord\\.asp\\?RecordID=(\\d+)', 1)
 		WHERE link_raw LIKE '%indexfungorum.org/Names/NamesRecord.asp?RecordID=%'
 	""")
-	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE fungorum_id IS NOT NULL;").fetchone()[0] } Fungorum IDs to CoL""")
+	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE fungorum_id IS NOT NULL;").fetchall()[0][0] } Fungorum IDs to CoL""")
 	# POWO/IPNI ID from LSID URN, ~121k matched. Uses POWO IDs not IPNI as some end in -4
 	db.execute(f"""
 		ALTER TABLE {source['name']} ADD COLUMN IF NOT EXISTS powo_id VARCHAR;
 		UPDATE col SET powo_id = REGEXP_EXTRACT(link_raw, 'urn:lsid:ipni\\.org:names:(\\d+-\\d+)', 1)
 		WHERE link_raw LIKE '%urn:lsid:ipni.org:names:%'
 	""")
-	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE powo_id IS NOT NULL;").fetchone()[0] } POWO IDs to CoL""")
+	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE powo_id IS NOT NULL;").fetchall()[0][0] } POWO IDs to CoL""")
 	# WFO ID from worldfloraonline.org URL, ~1.2k matched (very sparse)
 	db.execute(f"""
 		ALTER TABLE {source['name']} ADD COLUMN IF NOT EXISTS wfo_id VARCHAR;
 		UPDATE col SET wfo_id = REGEXP_EXTRACT(link_raw, '(?:https?://)?list\\.worldfloraonline\\.org/(wfo-\\d+)(?:-\\d{4}-\\d{2})?', 1)
 		WHERE link_raw LIKE '%worldfloraonline.org/wfo-%'
 	""")
-	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE wfo_id IS NOT NULL;").fetchone()[0] } WFO IDs to CoL""")
+	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE wfo_id IS NOT NULL;").fetchall()[0][0] } WFO IDs to CoL""")
 	# Tropicos ID from tropicos.org URL, ~25k matched
 	db.execute(f"""
 		ALTER TABLE {source['name']} ADD COLUMN IF NOT EXISTS tropicos_id UINTEGER;
 		UPDATE col SET tropicos_id = REGEXP_EXTRACT(link_raw, 'https://www\\.tropicos\\.org/name/(\\d+)', 1)
 		WHERE link_raw LIKE '%tropicos.org/name/%'
 	""")
-	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE tropicos_id IS NOT NULL;").fetchone()[0] } Tropicos IDs to CoL""")
+	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE tropicos_id IS NOT NULL;").fetchall()[0][0] } Tropicos IDs to CoL""")
 	# All IDs extracted, drop the raw URL column to save parquet space
 	db.execute(f"""ALTER TABLE col DROP COLUMN link_raw;""")
 

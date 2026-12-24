@@ -1,156 +1,198 @@
-#		The occurence data is fantastic, but the backbone is terrible. We basically only use it
-#		for seeing if GBIF also accepted a taxon (if we have at least one other source),
-#		to improve our ocurence consolidation with basic lookups, and for vernauclar names.
-# 
-# 		An international network and data infrastructure funded by the world's governments and aimed at providing anyone, 
-# 		anywhere, open access to data about all types of life on Earth.
-#
-#		Great notes at: https://data-blog.gbif.org/post/gbif-backbone-taxonomy/
-#		The backbone is built from other checklists. These include:
-#   	55 authority checklists, a checklist generated from the type specimens shared on GBIF, 
-# 		[EDIT 2024-04-30 the latest versions of the Backbone taxonomy no longer include this checklist as it contained a 
-# 		number of issues and was difficult to update as it relied on many different occurrence publishers.]
-#    	two large sources for stable Operational Taxonomic Units (OTUs): iBOL Barcode Index Numbers and the 
-# 		UNITE Species Hypothesis identifiers, and any checklist shared by PLAZI.org on GBIF (currently 27,054 but not all 
-# 		these were available when the backbone was generated).
+# GBIF occurrence taxonomy: the COL XR release behind GBIF's live matching index
+import os
+import re
+import shutil
+import zipfile
+import duckdb
 
+from .. import SRC_DIR, TMP_DIR, settings
+from ..utils.downloader import get_local_source_file
+from ..utils.filehandlers import fetch, get_file
+from ..utils.log import mesologger
+from ..utils.s3 import storage
+from ..utils.queries import build_rank_and_status, coldp_vernacular, find_hybrids, name_cleanup, validate, write_to_disc
+from .col import add_coldp_distributions, coldp_references
+
+# Select the rolling GBIF checklist, not the release advertised by the registry
+CHECKLIST_KEY = '7ddf754f-d193-4cc9-b351-99906754a03b'
+# Keep string IDs separate from numeric gbif.* artifacts used by the legacy geo pipeline
 source = {
-    "name": "gbif",
-    "url": "https://hosted-datasets.gbif.org/datasets/backbone/current/backbone.zip",
-	"citation": '<a href="https://www.gbif.org" class="medium">GBIF</a>, Döring, M. (YYYY). GBIF Backbone Taxonomy. Version YYYY-MM-DD. GBIF Secretariat, Copenhagen, DK. <a href="https://doi.org/10.15468/39omei" class="medium">https://doi.org/10.15468/39omei</a>'
+	'name': 'colxr',
+	'citation': 'Catalogue of Life Extended Release used by GBIF, YYYY-MM-DD',
 }
 
-# Internal
-from ..utils.log import mesologger
-from .. import SRC_DIR, TMP_DIR, settings
+# Discover the matching release only on the download host
+async def matching_dataset(session):
+	# GBIF's main index can lag the public COL download by several months
+	async with session.get('https://api.gbif.org/v2/species/match/metadata', params={'checklistKey': CHECKLIST_KEY}) as response:
+		# Do not fall back to an unrelated rolling export on API failure
+		response.raise_for_status()
+		# Ignore secondary indexes such as the legacy Backbone
+		index = (await response.json())['mainIndex']
+	# Validate both the selected namespace and the numbered export key
+	key = str(index['clbDatasetKey'])
+	if index['datasetKey'] != CHECKLIST_KEY or not key.isdecimal(): raise ValueError('Invalid GBIF matching index')
+	return key
 
-# File handling
-import zipfile
-from ..utils.filehandlers import fetch
-
-# DB
-import duckdb
-from ..utils.queries import strip_author_from_name, name_cleanup, find_hybrids, build_rank_and_status, validate, write_to_disc, language_mappings
-
-# Main function called as asyncio Task from run.py
+# Fetch a numbered export and preserve its key in the source filename for offline processing
 async def update_gbif(session):
-	mesologger.info(f"############### Starting GBIF Update ###############")
-	update_available = await fetch(session, source)
-	# See if we have an update and if yes process it
-	if (update_available or settings.FORCE) and not settings.DOWNLOAD_ONLY: process_gbif(source)
-	# Return the source dict containing processing outcomes
-	return source
+	# Do not reuse mutable fetch state across timer runs
+	current = source.copy()
+	# Use the ordinary Base downloader locally when aria2 is unavailable; S3 streams directly
+	if storage.is_s3() or shutil.which('aria2c'): current['use_aria'] = 4
+	# Check the exact export before the generic date-based cache can reuse an unrelated ZIP
+	cached = get_local_source_file(current['name'])
+	# Recover the number without trusting an old unpinned colxr.YYYYMMDD.zip
+	pin = re.fullmatch(r'colxr\.(\d{8})\.(\d+)\.zip', cached or '')
+	# The cruncher must use the download host's selection, even after a matcher change
+	if not settings.CHECK_FOR_DOWNLOADS and not pin: raise RuntimeError('No pinned COL XR source; run --download -d gbif first')
+	# Resolve the selected export and carry its stable URL in the existing source manifest
+	key = await matching_dataset(session) if settings.CHECK_FOR_DOWNLOADS else pin[2]
+	current['clb_dataset_key'] = key
+	current['url'] = f'https://api.checklistbank.org/dataset/{key}/export.zip?extended=true&format=ColDP'
+	# Keep the date segment compatible with normal Canopy versioning
+	current['suffix'] = f'.{key}.zip'
+	# Reject a different dataset on the same date or a rollback instead of silently mixing releases
+	if settings.CHECK_FOR_DOWNLOADS:
+		# Use the numbered release date, not the export job's HTTP modification time
+		async with session.get(f'https://api.checklistbank.org/dataset/{key}') as response:
+			response.raise_for_status()
+			# Validate the source type as well as its identity
+			dataset = await response.json()
+		if dataset['origin'] != 'xrelease' or str(dataset['key']) != key: raise ValueError('GBIF did not select a COL XR release')
+		# Let fetch use its ordinary date comparison only after verifying the exact pin
+		current['timestamp_remote'] = int(dataset['issued'].replace('-', ''))
+		if cached and int(cached.split('.')[1]) >= current['timestamp_remote'] and cached != f"colxr.{current['timestamp_remote']}.{key}.zip":
+			raise RuntimeError(f'Cached {cached} conflicts with GBIF matching dataset {key}')
+	# A date-only parquet must not be selected for a different numbered export
+	stamp = current['timestamp_remote'] if settings.CHECK_FOR_DOWNLOADS else int(pin[1])
+	processed = get_file(current['name'])
+	if processed and (int(processed.split('.')[1]) > stamp or (int(processed.split('.')[1]) == stamp and (not pin or pin[2] != key))):
+		raise RuntimeError('Cannot verify the processed COL XR release against the GBIF matching index')
+	# Require the exact pin before fetch records the source state or hydrates a previous ZIP
+	current['expected_download'] = f'colxr.{stamp}.{key}.zip'
+	# Fetch also handles S3 hydration and normal source checkpoints
+	mesologger.info(f'GBIF matching index uses COL XR dataset {key}')
+	changed = await fetch(session, current)
+	# Keep transfer controls out of the release metadata
+	current.pop('expected_download')
+	# Do not unpack the archive on the download-only host
+	if not settings.DOWNLOAD_ONLY and (changed or settings.FORCE): process_gbif(current)
+	return current
 
+# Retain the complete scoped usage graph, not just rows that vote for acceptance
 def process_gbif(source: dict):
-	# Resolve local source path (already ensured by fetch in S3 mode)
-	source_path = source.get('local_path') or f"{SRC_DIR}/{source['latest_download']}"
-	# Load zipfile and duckdb
-	with zipfile.ZipFile(source_path, 'r') as zip, duckdb.connect(':memory:') as db:
-		# Route DuckDB spill files to canopy temp directory
+	# Use the local archive prepared by fetch, including hydrated S3 sources
+	path = source.get('local_path') or os.path.join(SRC_DIR, source['latest_download'])
+	with zipfile.ZipFile(path) as archive, duckdb.connect(':memory:') as db:
+		# Check the numeric top-level key at the start of ChecklistBank's metadata header
+		with archive.open('metadata.yaml') as metadata: key = re.search(rb'(?m)^key: ([0-9]+)\r?$', metadata.read(4096))
+		# Reject a redirected or incorrectly cached export before reading gigabytes of data
+		if not key or key[1].decode() != source['clb_dataset_key']: raise ValueError('COL XR archive does not match the GBIF dataset key')
+		# Keep temporary data inside Canopy's selected workspace
 		db.execute(f"SET temp_directory = '{TMP_DIR}'")
-		# Load the initial tsv files
-		taxa_tsv = db.read_csv(zip.open('Taxon.tsv'),parallel=True,ignore_errors=True)
-		distribution_tsv = db.read_csv(zip.open('Distribution.tsv'),parallel=True,ignore_errors=True)
-		# Source contains weirdly formatted IPNI etc links
-		description_tsv = db.read_csv(zip.open('Description.tsv'),parallel=True)
-		mesologger.info(f"Unpacked gbif archive")
-		# Build initial table
-		db.execute(f"""
-			CREATE TABLE gbif AS SELECT 
-				-- GBIF backbone taxon ID, ~2.98M rows after kingdom filter
-				CAST(taxonID AS UINTEGER) AS id_raw,
-			 	lower(scientificName) AS name_clean,
-			 	CAST(parentNameUsageID AS UINTEGER) AS parent_raw,
-				-- Keep acceptedNameUsageID so synonym occurrences can map to accepted GBIF keys
-				CAST(acceptedNameUsageID AS UINTEGER) AS accepted_raw,
-			 	scientificNameAuthorship AS author_raw,
-			 	taxonRank AS rank_raw,
-				-- hierarchy from Taxon.tsv, noisy but broad coverage
-				lower(kingdom) AS kingdom,
-				lower(phylum) AS phylum,
-				lower(class) AS class,
-				lower("order") AS "order",
-				lower(family) AS family,
-				lower(genus) AS genus,
-				-- taxonomicStatus: accepted/synonym/doubtful etc
-			 	taxonomicStatus AS status_raw,
-			FROM taxa_tsv t
-			WHERE kingdom IN ('Plantae','Fungi')
-		""")
-		# Log
-		mesologger.info(f"Loaded {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchone()[0]:,} plants & fungi from { source['name'] }")
-		# Distribution.tsv: TDWG codes or 2-letter country codes, same pattern as CoL
-		# native_to ~117k taxa (native only), regions ~601k taxa (all establishment means)
+		# Load all identifiers as text, including numeric-looking usage IDs
+		names = db.read_csv(archive.open('NameUsage.tsv'), delimiter='\t', quotechar='\0', null_padding=True, all_varchar=True)
+		# Keep raw names for molecular records, which cannot pass through Latin name cleanup
 		db.execute("""
-			ALTER TABLE gbif ADD COLUMN IF NOT EXISTS native_to VARCHAR[];
-			WITH habitats AS (SELECT taxonID, list_distinct(array_agg(
-				CASE 
-					-- strip tdwg: prefix and -oo country suffix
-					WHEN lower(locationID) LIKE 'tdwg:%' THEN replace(replace(lower(locationID), 'tdwg:', ''),'-oo','')
-					-- bare 2-letter ISO country codes
-					WHEN length(countryCode) = 2 THEN lower(countryCode)
-					ELSE NULL
-				END)) AS locations
-				FROM distribution_tsv WHERE establishmentMeans = 'native' GROUP BY taxonID 
-			)
-			UPDATE gbif SET native_to = h.locations FROM habitats h WHERE gbif.id_raw = h.taxonID;
+			CREATE TABLE colxr AS SELECT
+				"col:ID" AS id_raw, "col:parentID" AS parent_raw, "col:status" AS status_raw,
+				"col:scientificName" AS name_raw, "col:rank" AS rank_raw,
+				CASE WHEN "col:rank" <> 'unranked' THEN lower("col:scientificName") END AS name_clean,
+				"col:authorship" AS author_raw, "col:notho" IS NOT NULL AS hybrid,
+				lower(CASE WHEN "col:rank" = 'kingdom' THEN "col:scientificName" ELSE "col:kingdom" END) AS kingdom,
+				lower("col:phylum") AS phylum, lower("col:class") AS class, lower("col:order") AS "order",
+				lower("col:family") AS family, lower("col:genus") AS genus, lower("col:species") AS species,
+				"col:nameReferenceID" AS ref_id,
+				NULLIF(regexp_extract("col:combinationAuthorshipYear", '[0-9]{4}'), '')::USMALLINT AS year,
+				"col:alternativeID" AS taxon_ids, "col:nameAlternativeID" AS name_ids, "col:link" AS link_raw
+			FROM names;
 		""")
-		mesologger.info(f"Added native habitats to {db.execute('SELECT COUNT(*) FROM ' + source['name'] + ' WHERE native_to IS NOT NULL;').fetchone()[0]:,} { source['name'] } rows")
-		# Same aggregation but without native filter
+		# Older ColDP releases leave synonym kingdom empty; only accepted targets supply scope
 		db.execute("""
-			ALTER TABLE gbif ADD COLUMN IF NOT EXISTS regions VARCHAR[];
-			WITH habitats AS (SELECT taxonID, list_distinct(array_agg(
-				CASE 
-					WHEN lower(locationID) LIKE 'tdwg:%' THEN replace(replace(lower(locationID), 'tdwg:', ''),'-oo','')
-					WHEN length(countryCode) = 2 THEN lower(countryCode)
-					ELSE NULL
-				END)) AS locations
-				FROM distribution_tsv GROUP BY taxonID 
-			)
-			UPDATE gbif SET regions = h.locations FROM habitats h WHERE gbif.id_raw = h.taxonID;
+			UPDATE colxr AS u SET kingdom = a.kingdom FROM colxr AS a
+			WHERE u.kingdom IS NULL AND u.status_raw IN ('synonym','ambiguous synonym','misapplied')
+				AND u.parent_raw = a.id_raw AND a.status_raw IN ('accepted','provisionally accepted')
+				AND a.kingdom IN ('plantae','fungi');
+			DELETE FROM colxr WHERE kingdom IS NULL OR kingdom NOT IN ('plantae','fungi');
 		""")
-		mesologger.info(f"Added regions to {db.execute('SELECT COUNT(*) FROM ' + source['name'] + ' WHERE regions IS NOT NULL;').fetchone()[0]:,} { source['name'] } rows")
-		# GBIF embeds author in scientificName, strip it out
-		strip_author_from_name(db, source)
-		# GBIF appends year to author like "L., 1753" — split into year column (~4% populated)
-		db.execute(f"""
-			ALTER TABLE gbif ADD COLUMN IF NOT EXISTS year USMALLINT;
-			UPDATE gbif SET 
-				author_raw = regexp_replace(author_raw, ', [0-9]{{4}}$', ''),
-				year = regexp_extract(author_raw, ', ([0-9]{{4}})$', 1)
-			WHERE regexp_matches(author_raw, '.*?, [0-9]{{4}}$')
+		# Retain structured cross-references before cleaning scientific names
+		add_identifiers(db)
+		# Use the same strict reference, authorship and trailing title year precedence as Base
+		refs = coldp_references(archive, db)
+		db.execute(r"""
+			UPDATE colxr SET year = coalesce(
+				CASE WHEN flatten(r.issued."date-parts")[1] >= 0 THEN flatten(r.issued."date-parts")[1] END,
+				colxr.year, NULLIF(regexp_extract(r.title, '\(([0-9]{4})\)\s*$', 1), '')::USMALLINT)
+			FROM refs r WHERE ref_id = r.id;
+			ALTER TABLE colxr DROP COLUMN ref_id;
 		""")
-		# Fetch all vernacular names below
-		gbif_vernacular(zip,db)
-		# Clean up the ranks
-		build_rank_and_status(db, source)
-		# Find hybrids
+		# Use shared Base normalization without treating synonyms as hierarchy edges
 		find_hybrids(db, source)
-		# Clean up names
 		name_cleanup(db, source)
-        # Check integrity
+		# Preserve raw status alongside the common acceptance flags
+		build_rank_and_status(db, source)
+		# Require a unique, nonempty source graph before joining occurrence identifiers
+		rows, distinct_ids = db.execute('SELECT count(*), count(distinct id_raw) FROM colxr').fetchall()[0]
+		if not rows or rows != distinct_ids: raise ValueError('Empty or non-unique GBIF XR usage graph')
+		# A misapplied usage is not a normal synonym but still has an accepted target
+		invalid = db.execute("""
+			SELECT count(*) FROM colxr u LEFT JOIN colxr a ON u.parent_raw = a.id_raw AND a.accepted AND u.kingdom = a.kingdom
+			WHERE u.status_raw IN ('synonym','ambiguous synonym','misapplied') AND a.id_raw IS NULL
+		""").fetchall()[0][0]
+		if invalid: raise ValueError(f'{invalid:,} XR usages have no in-scope accepted target')
+		# Share the language and distribution rules with curated Base
+		vernacular = db.read_csv(archive.open('VernacularName.tsv'), delimiter='\t', quotechar='\0', null_padding=True, all_varchar=True)
+		coldp_vernacular(vernacular, db, source)
+		add_coldp_distributions(archive, db, 'colxr')
+		# Add only properties with existing Meso consumers
+		add_traits(archive, db)
+		# Validate Latin names without reporting hundreds of thousands of molecular codes as spelling errors
 		validate(db, source)
-		# Write to disc
-		write_to_disc(db,source)
+		# Restore unranked labels without stripping the digits that distinguish molecular records
+		db.execute("UPDATE colxr SET name_clean = lower(name_raw) WHERE rank_raw = 'unranked'")
+		# Publish only the validated, complete source graph
+		write_to_disc(db, source)
 
-# Add vernacular names from VernacularName.tsv, ~76k taxa get names (~2%)
-# Names split on semicolons/colons, language codes normalized to 2-letter ISO
-def gbif_vernacular(zip: zipfile.ZipFile, db: duckdb.DuckDBPyConnection):
-	vernacular_tsv = db.read_csv(zip.open('VernacularName.tsv'),parallel=True)
-	db.execute(f"""
-		ALTER TABLE gbif ADD COLUMN IF NOT EXISTS vernacular VARCHAR[];
-		-- 3-letter to 2-letter ISO language mapping
-		WITH mapping_values AS (SELECT * FROM (VALUES {language_mappings}) AS t(lang3, lang2)),
-		-- split semicolon/colon-separated names into individual rows
-		names AS (
-			SELECT v.taxonId, COALESCE(mv.lang2, v.language) as iso_lang, unnest(split(regexp_replace(v.vernacularName,'[;:]', ',', 'g'),',')) AS name
-			FROM vernacular_tsv v LEFT JOIN mapping_values mv ON v.language = mv.lang3
-			-- only keep names for taxa in our filtered plantae/fungi set
-			WHERE EXISTS (SELECT 1 FROM gbif g WHERE g.id_raw = v.taxonId))
-		-- aggregate into lang:name array per taxon
-		UPDATE gbif g SET vernacular = (
-			SELECT array_agg(n.iso_lang || ':' || n.name)
-			FROM names n WHERE g.id_raw = n.taxonId AND n.iso_lang IS NOT NULL GROUP BY n.taxonId
-		);
+# Keep multiple distinct IDs per usage instead of arbitrarily picking one authority link
+def add_identifiers(db):
+	# Keep name-level and concept-level evidence separate when the namespace differs
+	patterns = {
+		'wfo': ('taxon_ids', r'(?:^|,)wfo:(wfo-[0-9]+)(?:-[0-9]{4}-[0-9]{2})?(?:$|\b)'),
+		'inaturalist': ('taxon_ids', r'(?:^|,)inat:([0-9]+)\b'),
+		'wikidata': ('taxon_ids', r'(?:^|,)wikidata:(Q[0-9]+)\b'),
+		'itis': ('taxon_ids', r'(?:^|,)tsn:([0-9]+)\b'),
+		'ncbi': ('taxon_ids', r'(?:^|,)ncbi:txid([0-9]+)\b'),
+		'grin': ('taxon_ids', r'(?:^|,)grin:([^,]+)'),
+		'iucn': ('taxon_ids', r'(?:^|,)iucn:([0-9]+)\b'),
+		'ipni': ('name_ids', r'(?:^|,)ipni:([0-9]+-[0-9]+)\b'),
+		'tropicos': ('name_ids', r'(?:^|,)tropicos:([0-9]+)\b'),
+		'fungorum': ('link_raw', r'indexfungorum\.org/Names/NamesRecord\.asp\?RecordID=([0-9]+)'),
+		'powo': ('link_raw', r'urn:lsid:ipni\.org:names:([0-9]+-[0-9]+)'),
+	}
+	# Keep the source list order from affecting repeated builds
+	fields = [f"NULLIF(list_sort(list_distinct(regexp_extract_all({field}, '{pattern}', 1))), []) AS {authority}_ids" for authority, (field, pattern) in patterns.items()]
+	# Project only scoped usages and discard the raw concatenated strings
+	db.execute(f"CREATE OR REPLACE TABLE colxr AS SELECT * EXCLUDE(taxon_ids, name_ids, link_raw), {', '.join(fields)} FROM colxr")
+
+# Map positive usage evidence only; absence is not a negative assertion
+def add_traits(archive, db):
+	# Older XR releases provide only the header
+	props = db.read_csv(archive.open('TaxonProperty.tsv'), delimiter='\t', quotechar='\0', header=True, all_varchar=True)
+	# Group by exact usage ID so statements from different sources cannot multiply rows
+	db.execute("""
+		CREATE OR REPLACE TABLE colxr AS WITH properties AS (
+			SELECT "col:taxonID" AS id_raw, "col:property" AS trait, "col:value" AS val FROM props
+		), flags AS (
+			SELECT id_raw,
+				NULLIF(bool_or(trait = 'habit' AND val = 'herb') AND bool_or(trait = 'Economic Use - Food additives' AND val = 'flavoring'), false) AS herb,
+				NULLIF(bool_or(trait = 'Economic Use - Medicines' AND val IN ('folklore','source of pharmaceutical agent')), false) AS medicinal,
+				NULLIF(bool_or(trait = 'Economic Use - Human food'), false) AS edible,
+				NULLIF(bool_or(trait = 'Economic Use - Human food' AND val IN ('fruit','fruits')), false) AS fruit,
+				NULLIF(bool_or(trait = 'Economic Use - Human food' AND val = 'vegetable'), false) AS vegetable,
+				NULLIF(bool_or(trait = 'Economic Use - Social' AND val IN ('hallucinogen','narcotic','psychoactive')), false) AS psychoactive,
+				NULLIF(bool_or(trait IN ('Economic Use - Materials','Economic Use - Fuels')), false) AS useful
+			FROM properties GROUP BY id_raw
+		)
+		SELECT * FROM colxr LEFT JOIN flags USING (id_raw);
 	""")
-	db.sql(f"""SELECT id_raw, name_clean, vernacular FROM gbif WHERE vernacular IS NOT NULL ORDER BY len(vernacular) DESC;""").show(max_rows=100)

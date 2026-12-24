@@ -28,6 +28,9 @@ async def fetch(session, source: dict) -> bool:
 		source['download_updated'] = bool(await pull(session, source))
 		# Log successful source refresh for checkpoint gating visibility
 		if source['download_updated']: mesologger.info(f"Successfully fetched new remote version of { source['name'] }.")
+	# Never record a pinned URL against the old file left behind by a failed transfer
+	if source.get('expected_download') and source.get('latest_download') != source['expected_download']:
+		raise RuntimeError(f"Required source archive unavailable: {source['expected_download']}")
 	# Resolve processed metadata before hydrating source contents so filename comparisons stay metadata-only
 	if not source.get('latest_processed'):
 		# Fetch the latest processed filename from the active storage backend
@@ -86,7 +89,10 @@ def get_latest_processed() -> dict | None:
 			'timestamp_processed': item.split('.')[1]
 		}
 		# Import dataset module to get citation metadata for release manifest
-		module = importlib.import_module(f"importer.canopy.datasets.{dataset}")
+		# Keep XR and frozen Backbone artifact names distinct while the GBIF handler moves to XR
+		module_name = {'colxr': 'gbif', 'gbif': 'gbif_legacy'}.get(dataset, dataset)
+		# Resolve the citation from the processor that actually owns this artifact
+		module = importlib.import_module(f"importer.canopy.datasets.{module_name}")
 		if module: 
 			# Also handle Tropicos edge cases where we have multiple sources
 			source_dict = (getattr(module, "source", None) or (getattr(module, "sources", [])[:1] or [None])[0])
