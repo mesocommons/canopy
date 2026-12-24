@@ -214,5 +214,5 @@ def ncbi_merged(db: duckdb.DuckDBPyConnection):
 		WITH m AS (SELECT new_taxid, array_agg(old_taxid) AS olds FROM merged GROUP BY new_taxid)
 		UPDATE ncbi n SET merged_from = m.olds FROM m WHERE n.id_raw = m.new_taxid;
 	""")
-	hits = db.execute("SELECT COUNT(*) FROM ncbi WHERE merged_from IS NOT NULL").fetchone()[0]
+	hits = db.execute("SELECT COUNT(*) FROM ncbi WHERE merged_from IS NOT NULL").fetchall()[0][0]
 	mesologger.info(f"Attached merged-taxid redirects to {hits:,} accepted rows")

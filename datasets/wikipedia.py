@@ -53,9 +53,9 @@ def build_abstracts(release: dict, db: duckdb.DuckDBPyConnection, update_only: b
 			WHERE en_page_title IS NOT NULL
 			{ 'LIMIT 100' if settings.DEBUG else '' };
 		""")
-		by_id_count = db.execute("SELECT COUNT(*) FROM wikipedia_abstracts WHERE abstract IS NOT NULL").fetchone()[0]
+		by_id_count = db.execute("SELECT COUNT(*) FROM wikipedia_abstracts WHERE abstract IS NOT NULL").fetchall()[0][0]
 		mesologger.info(f"Downloaded {by_id_count:,} abstracts by en_page_title")
-		mesologger.info(f"Fresh download via Wikipedia API complete, {db.execute("SELECT COUNT(*) FROM wikipedia_abstracts WHERE abstract IS NOT NULL").fetchone()[0]:,} abstracts found")
+		mesologger.info(f"Fresh download via Wikipedia API complete, {by_id_count:,} abstracts found")
 	# Otherwise update our existing table
 	else:
 		wikipedia_parquet = db.read_parquet(storage.parquet_url(os.path.join(API_DATA_DIR, f"wikipedia_abstracts.parquet")))	
@@ -95,10 +95,10 @@ def build_abstracts(release: dict, db: duckdb.DuckDBPyConnection, update_only: b
 				LIMIT {refresh_limit}
 			);
 		""")
-		by_id_count = db.execute("SELECT COUNT(*) FROM wikipedia_abstracts WHERE abstract IS NOT NULL").fetchone()[0]
+		by_id_count = db.execute("SELECT COUNT(*) FROM wikipedia_abstracts WHERE abstract IS NOT NULL").fetchall()[0][0]
 		differential = int(by_id_count-current_count)
 		if differential > 0: mesologger.info(f"Downloaded {differential:,} new or updated abstracts by en_page_title")
-		mesologger.info(f"Update via Wikipedia API complete, we currently have {db.execute("SELECT COUNT(*) FROM wikipedia_abstracts WHERE abstract IS NOT NULL").fetchone()[0]:,} abstracts")
+		mesologger.info(f"Update via Wikipedia API complete, we currently have {by_id_count:,} abstracts")
 	# Extended logging
 	if settings.VERBOSE: db.sql("SELECT * FROM wikipedia_abstracts").show(max_rows=100)
 	# Write parquet

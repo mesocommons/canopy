@@ -354,7 +354,7 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 		FROM tropicos WHERE name_clean NOT IN (SELECT name_clean FROM meso)
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
-	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'tropicos'").fetchone()[0]:,} plant names from Tropicos""")
+	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'tropicos'").fetchall()[0][0]:,} plant names from Tropicos""")
 	# Also add Tropicos IDs to existing WCVP rows
 	# db.execute("""
 	#	WITH tropicos_lookup AS (SELECT DISTINCT id_raw, name_clean, rank_clean FROM tropicos)
@@ -508,7 +508,7 @@ def create_hashes(results: dict, db: duckdb.DuckDBPyConnection):
 		UPDATE meso SET dedupe = TRUE 
 		WHERE id_meso IN (SELECT id_meso FROM meso GROUP BY id_meso HAVING COUNT(*) > 1);
 	""")
-	dupes = db.sql(f"SELECT COUNT(*) FROM meso WHERE dedupe").fetchone()[0]
+	dupes = db.sql("SELECT COUNT(*) FROM meso WHERE dedupe").fetchall()[0][0]
 	if dupes: 
 		mesologger.info(f"Consolidating {dupes:,} rows with duplicate IDs after initial hashing...")
 		# Show redundant data
@@ -517,7 +517,7 @@ def create_hashes(results: dict, db: duckdb.DuckDBPyConnection):
 		  		SELECT id_meso, array_agg(source), {', '.join([f'array_agg({id}_id)' for id in core_authorities])}, {', '.join([f'array_agg({v})' for v in votes_held])}, COUNT(*) as count 
 				FROM meso WHERE dedupe GROUP BY id_meso HAVING COUNT(*) > 1 ORDER BY count DESC
 			""").show(max_rows=20)
-		initial_count = db.sql(f"SELECT COUNT(*) FROM meso").fetchone()[0]
+		initial_count = db.sql("SELECT COUNT(*) FROM meso").fetchall()[0][0]
 		# Execute
 		db.execute(f"""
 			-- Create unique ID rows by picking a value for each column from first the row with the most non-NULL overall values, and 
@@ -551,7 +551,7 @@ def create_hashes(results: dict, db: duckdb.DuckDBPyConnection):
 			DROP TABLE deduped;
 			ALTER TABLE meso DROP COLUMN dedupe;
 		""")
-		reduced_id_count = db.sql(f"SELECT COUNT(*) FROM meso").fetchone()[0]
+		reduced_id_count = db.sql("SELECT COUNT(*) FROM meso").fetchall()[0][0]
 		mesologger.info(f"""Reduced {initial_count:,} rows to {reduced_id_count:,} by consolidating those {dupes:,} duplicate IDs""")
 
 # Additional iNaturalist, IUCN, Wikidata to complete full dataset
@@ -662,7 +662,7 @@ def reduce_vernacular(results: dict, db: duckdb.DuckDBPyConnection):
 			CROSS JOIN LATERAL (SELECT UNNEST(s.vernacular) AS unnested) AS u
 			GROUP BY m.id_meso, m.name_consensus, lang
 		""")
-		total_count = db.execute("SELECT COUNT(*) FROM quality_vernacular").fetchone()[0]
+		total_count = db.execute("SELECT COUNT(*) FROM quality_vernacular").fetchall()[0][0]
 		mesologger.info(f"Added {int(total_count-current_count):,} vernacular names from {source}")
 		current_count = total_count
 	# Log
@@ -674,7 +674,7 @@ def reduce_vernacular(results: dict, db: duckdb.DuckDBPyConnection):
 	# Merge tables, remove name_consensus values and make all lowercase
 	db.execute(f"""
 		CREATE TEMP TABLE merged_vernacular AS
-		SELECT id_meso, name_consensus, lang, list_filter(list_transform(flatten(array_agg(names)), x -> lower(x)), x -> x != name_consensus) AS names
+		SELECT id_meso, name_consensus, lang, list_filter(list_transform(flatten(array_agg(names)), lambda x: lower(x)), lambda x: x != name_consensus) AS names
 		FROM (
 			SELECT id_meso, name_consensus, lang, names FROM quality_vernacular
 			UNION ALL
@@ -684,7 +684,7 @@ def reduce_vernacular(results: dict, db: duckdb.DuckDBPyConnection):
 		DROP TABLE quality_vernacular;
 		DROP TABLE wikidata_vernacular;
 	""")
-	mesologger.info(f"Merged vernacular data into {db.execute("SELECT COUNT(*) FROM merged_vernacular").fetchone()[0]:,} ID/language pairs")
+	mesologger.info(f"Merged vernacular data into {db.execute("SELECT COUNT(*) FROM merged_vernacular").fetchall()[0][0]:,} ID/language pairs")
 	if settings.VERBOSE: db.sql("SELECT * FROM merged_vernacular ORDER BY id_meso DESC").show()
 	# Delete all rows that have empty arrays (because we remove name_consensus values in the previous step and that's all they had)
 	db.execute("DELETE FROM merged_vernacular WHERE len(names) = 0;")
@@ -713,28 +713,28 @@ def reduce_vernacular(results: dict, db: duckdb.DuckDBPyConnection):
 	# Order each multiset by usage so its seed deterministically represents its nearest variants
 	db.execute("""UPDATE merged_vernacular SET names = flatten(
 		list_transform(
-			list_sort(list_transform(list_distinct(names), x -> {'c': -len(list_filter(names, y -> y = x)), 'n': x})),
-			s -> list_transform(range(len(list_filter(names, y -> y = s.n))), i -> s.n)
+			list_sort(list_transform(list_distinct(names), lambda x: {'c': -len(list_filter(names, lambda y: y = x)), 'n': x})),
+			lambda s: list_transform(range(len(list_filter(names, lambda y: y = s.n))), lambda i: s.n)
 		)
 	) WHERE process;""")
 	# Count rows that need their first similarity bucket
-	remaining = db.execute("SELECT COUNT(*) FROM merged_vernacular WHERE process").fetchone()[0]
+	remaining = db.execute("SELECT COUNT(*) FROM merged_vernacular WHERE process").fetchall()[0][0]
 	mesologger.info(f"Starting Levenshtein process for {remaining:,} rows...")
 	while True:
 		# Extract: Find any names that are Levenshtein distance < 3 from the first item in the (remaining) source list
 		mesologger.info(f"(lev:bucket) {remaining:,} rows left to process               ", extra={'sameline': True})
 		db.execute("""UPDATE merged_vernacular SET 
 			-- Keep every source occurrence so the representative reflects actual usage
-			bucket = list_filter(names, x -> levenshtein(names[1],x) < 3) WHERE process;""")
+			bucket = list_filter(names, lambda x: levenshtein(names[1],x) < 3) WHERE process;""")
 		# Keep the frequency-ranked seed as the representative for its similarity bucket
 		mesologger.info(f"(lev:common) {remaining:,} rows left to process               ", extra={'sameline': True})
 		db.execute("""UPDATE merged_vernacular SET most_common = names[1] WHERE process;""")
 		# Replace: Replace their occurrence in the target list with the most common spelling variant
 		mesologger.info(f"(lev:transf) {remaining:,} rows left to process               ", extra={'sameline': True})
 		db.execute("""UPDATE merged_vernacular SET 
-			names = list_filter(names, x -> NOT list_contains(bucket, x)),
+			names = list_filter(names, lambda x: NOT list_contains(bucket, x)),
 			-- Faster if we only do it for operations where we actually need to replace multiple names with common_name 
-			target = CASE WHEN len(list_distinct(bucket)) > 1 THEN list_transform(target, x -> CASE WHEN list_contains(bucket, x) THEN most_common ELSE x END)
+			target = CASE WHEN len(list_distinct(bucket)) > 1 THEN list_transform(target, lambda x: CASE WHEN list_contains(bucket, x) THEN most_common ELSE x END)
 					 ELSE target 
 					 END
 			WHERE process 
@@ -743,7 +743,7 @@ def reduce_vernacular(results: dict, db: duckdb.DuckDBPyConnection):
 		mesologger.info(f"(lev:update) {remaining:,} rows left to process               ", extra={'sameline': True})
 		db.execute("""UPDATE merged_vernacular SET process = FALSE WHERE process AND len(names) = 0;""")
 		# See if we have anything left
-		remaining = db.execute("SELECT COUNT(*) FROM merged_vernacular WHERE process").fetchone()[0]
+		remaining = db.execute("SELECT COUNT(*) FROM merged_vernacular WHERE process").fetchall()[0][0]
 		mesologger.info(f"(lev:counts) {remaining:,} rows left to process               ", extra={'sameline': True})
 		if settings.VERBOSE: 
 			db.sql("SELECT * FROM merged_vernacular WHERE process ORDER BY len(names) DESC;").show()
@@ -788,14 +788,14 @@ def reduce_vernacular(results: dict, db: duckdb.DuckDBPyConnection):
 		) mv
 		WHERE m.id_meso = mv.id_meso;
 	""")
-	mesologger.info(f"Added vernacular names to {db.execute("SELECT COUNT(*) FROM meso WHERE cardinality(vernacular) > 0").fetchone()[0]:,} rows")
+	mesologger.info(f"Added vernacular names to {db.execute("SELECT COUNT(*) FROM meso WHERE cardinality(vernacular) > 0").fetchall()[0][0]:,} rows")
 	if settings.VERBOSE: db.sql('SELECT id_meso, name_consensus, vernacular FROM meso WHERE vernacular IS NOT NULL ORDER BY cardinality(vernacular) DESC').show()
 	# Add most common english name as dedicated VARCHAR column
 	db.execute(f"""
 		ALTER TABLE meso ADD COLUMN common_name VARCHAR;
 		UPDATE meso SET common_name = list_mode(vernacular.en) WHERE vernacular IS NOT NULL;
 	""")
-	mesologger.info(f"""Added common name to {db.execute("SELECT COUNT(common_name) FROM meso").fetchone()[0]:,} rows""")
+	mesologger.info(f"""Added common name to {db.execute("SELECT COUNT(common_name) FROM meso").fetchall()[0][0]:,} rows""")
 
 # Walk up the parentage tree to add higher ranks
 def add_higher_ranks(results: dict, db: duckdb.DuckDBPyConnection):
@@ -848,7 +848,7 @@ def add_higher_ranks(results: dict, db: duckdb.DuckDBPyConnection):
 	""")
 	mesologger.info(f"Adding higher ranks")
 	# Extract data from DuckDB into Polars
-	taxa_df = db.execute("""SELECT id_meso, name_consensus, parent_consensus, rank_consensus FROM meso""").pl()
+	taxa_df = db.sql("""SELECT id_meso, name_consensus, parent_consensus, rank_consensus FROM meso""").pl()
 	mesologger.info(f"Dataframe loaded into polars")
 	# Create initial ancestry dataframe (direct parent relationships)
 	ancestry = (
@@ -1017,9 +1017,9 @@ def decide_acceptance(results: dict, db: duckdb.DuckDBPyConnection):
 		db.execute(f"""UPDATE meso SET accepted = TRUE WHERE list_any_value(accepted_by) IS NOT NULL AND kingdom = '{kingdom}';""")
 		# db.sql(f"SELECT id_meso, name_consensus, accepted, synonym, accepted_by, considered_synonym FROM meso WHERE kingdom = '{kingdom}' AND rank_consensus < 'SPECIES'::taxon_rank_enum AND list_any_value(accepted_by) IS NOT NULL;").show(max_rows=200)	
 		# Log
-		mesologger.info(f"""Accepted {db.sql(f"SELECT COUNT(*) FROM meso WHERE kingdom = '{kingdom}' AND accepted").fetchone()[0]:,} {kingdom} taxons""")
+		mesologger.info(f"""Accepted {db.sql(f"SELECT COUNT(*) FROM meso WHERE kingdom = '{kingdom}' AND accepted").fetchall()[0][0]:,} {kingdom} taxons""")
 		if settings.VERBOSE: db.sql(f"""SELECT id_meso, name_consensus, accepted_by FROM meso WHERE kingdom = '{kingdom}' AND accepted ORDER BY len(accepted_by) DESC""").show(max_rows=20)
-		reject_count = db.sql(f"SELECT COUNT(*) FROM meso WHERE kingdom = '{kingdom}' AND NOT accepted AND rank_consensus >= 'SPECIES'::taxon_rank_enum").fetchone()[0]
+		reject_count = db.sql(f"SELECT COUNT(*) FROM meso WHERE kingdom = '{kingdom}' AND NOT accepted AND rank_consensus >= 'SPECIES'::taxon_rank_enum").fetchall()[0][0]
 		if settings.VERBOSE:
 			mesologger.info(f"""Most popular of {reject_count:,} {kingdom} rejects:""")
 			db.sql(f"""SELECT id_meso, source, name_consensus, rank_consensus, accepted_by, wikidata_id, wikidata_pagecount FROM meso WHERE kingdom = '{kingdom}' AND NOT accepted AND rank_consensus >= 'SPECIES'::taxon_rank_enum ORDER BY wikidata_pagecount DESC LIMIT 20""").show(max_rows=20)
@@ -1039,8 +1039,8 @@ def dedupe_names(results: dict, db: duckdb.DuckDBPyConnection, rerun: bool = Fal
 		UPDATE meso SET dedupe = TRUE 
 		WHERE accepted AND name_consensus IN (SELECT name_consensus FROM meso WHERE accepted GROUP BY name_consensus HAVING COUNT(*) > 1);
 	""")
-	initial_count = db.sql(f"SELECT COUNT(*) FROM meso WHERE accepted").fetchone()[0]	
-	mesologger.info(f"Deduplicating {db.sql(f"SELECT COUNT(*) FROM meso WHERE dedupe").fetchone()[0]:,} non unique names")
+	initial_count = db.sql("SELECT COUNT(*) FROM meso WHERE accepted").fetchall()[0][0]
+	mesologger.info(f"Deduplicating {db.sql("SELECT COUNT(*) FROM meso WHERE dedupe").fetchall()[0][0]:,} non unique names")
 	if settings.VERBOSE: 
 		db.sql(f"""
 			SELECT array_agg(id_meso), name_consensus, array_agg(source), {', '.join([f'array_agg({id}_id)' for id in core_authorities])}, array_agg(accepted_by), array_agg(considered_synonym), COUNT(*) as count 
@@ -1055,7 +1055,7 @@ def dedupe_names(results: dict, db: duckdb.DuckDBPyConnection, rerun: bool = Fal
 		WHERE d.id_meso IN (SELECT id_meso FROM dupes d2 WHERE d2.name_consensus = d.name_consensus 
 		ORDER BY acceptance_count DESC, synonym_count ASC, year_consensus ASC LIMIT 1);
 	""")
-	mesologger.info(f"Picked {db.sql(f"SELECT COUNT(*) FROM preferred_rows").fetchone()[0]:,} rows to use")
+	mesologger.info(f"Picked {db.sql("SELECT COUNT(*) FROM preferred_rows").fetchall()[0][0]:,} rows to use")
 	# Create backfill values
 	extra_mode_values = ['wikipedia_page','iucn_status','common_name','wikicommons','wikispecies','bhl_page','qauthor'] + higher_ranks
 	db.execute(f"""
@@ -1122,13 +1122,13 @@ def dedupe_names(results: dict, db: duckdb.DuckDBPyConnection, rerun: bool = Fal
 		DROP TABLE dupes;
 		DROP TABLE preferred_rows;
 	""")
-	reduced_name_count = db.sql(f"SELECT COUNT(*) FROM meso WHERE accepted").fetchone()[0]
+	reduced_name_count = db.sql("SELECT COUNT(*) FROM meso WHERE accepted").fetchall()[0][0]
 	mesologger.info(f"""Reduced {initial_count:,} rows to {reduced_name_count:,} by consolidating {int(initial_count-reduced_name_count):,} name duplicates""")
-	# Duplicate names with arrays of all ranks and years (including duplicates)
-	rows = db.execute(f"""
+	# Keep duplicate names as a relation so the warning can show a sample
+	rows = db.sql("""
 		SELECT name_consensus FROM meso m WHERE accepted AND name_consensus IN (SELECT name_consensus FROM meso 
 		WHERE accepted GROUP BY name_consensus HAVING COUNT(*) > 1) GROUP BY name_consensus ORDER BY COUNT(*) DESC
-	""").fetchall()
+	""")
 	# Log any duplicates
 	if len(rows) > 0: 
 		mesologger.info(f"""Warning, still found duplicate names:""")
@@ -1186,7 +1186,7 @@ def consolidate_parents(results: dict, db: duckdb.DuckDBPyConnection):
 		WHERE m.accepted;
 	""")
 	# Log 
-	mesologger.info(f"""Built lookup table with all {db.execute("SELECT COUNT(*) FROM accepted_rows;").fetchone()[0]:,} accepted rows""")
+	mesologger.info(f"""Built lookup table with all {db.execute("SELECT COUNT(*) FROM accepted_rows;").fetchall()[0][0]:,} accepted rows""")
 	if settings.VERBOSE: db.sql("SELECT * FROM accepted_rows;").show()
 	# Remove all dangling parents (parents whose IDs are not in our accepted taxon list)
 	result = db.execute(f"""
@@ -1214,7 +1214,7 @@ def consolidate_parents(results: dict, db: duckdb.DuckDBPyConnection):
 		UPDATE meso SET child_count = COALESCE(cc.child_count, 0) FROM child_counts cc WHERE meso.id_meso = cc.parent_consensus;
 	""")
 	# Log
-	mesologger.info(f"""Counted children of {db.execute("SELECT COUNT(*) FROM meso WHERE child_count > 0;").fetchone()[0]:,} parental rows""")
+	mesologger.info(f"""Counted children of {db.execute("SELECT COUNT(*) FROM meso WHERE child_count > 0;").fetchall()[0][0]:,} parental rows""")
 	if settings.VERBOSE: db.sql("SELECT id_meso, source, name_consensus, child_count FROM meso ORDER BY child_count DESC LIMIT 20;").show()
 
 # Carefully add any potential missing name matches from GBIF, NCBI etc, ie sources that we use for climate and research, as well as missing parents after cleaning them up
@@ -1423,7 +1423,7 @@ def vote(results: dict, db: duckdb.DuckDBPyConnection, column: str, authorities:
 	# Start forming pool and columns
 	pool = []
 	for authority in authorities: 
-		if db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{authority}' AND column_name = '{column}'").fetchone() is not None:
+		if column in db.table(authority).columns:
 			pool.append(authority)
 			db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS {fieldname}_{authority} {column_types.get(column, 'VARCHAR')};""")
 	# Add pool and result columns
@@ -1511,7 +1511,7 @@ def vote(results: dict, db: duckdb.DuckDBPyConnection, column: str, authorities:
 	# Add value to votes held, used in dedupe etc later
 	votes_held.append(f"{fieldname}_consensus")
 	# Log results
-	name_column = 'name_consensus' if db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = 'meso' AND column_name = 'name_consensus'").fetchone() is not None else 'name_clean'
+	name_column = 'name_consensus' if 'name_consensus' in db.table('meso').columns else 'name_clean'
 	result = db.sql(f"""
 		SELECT {name_column}, {', '.join([f'{fieldname}_{authority}' for authority in pool])}, {fieldname}_consensus 
 		-- NULLS omitted, so > 1 is correct

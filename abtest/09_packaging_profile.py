@@ -95,7 +95,7 @@ def run_variant_a(db: duckdb.DuckDBPyConnection, log_path: str) -> dict:
 			list_distinct(
 				list_transform(
 					centroids,
-					coord -> [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]
+					lambda coord: [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]
 				)
 			)::JSON AS centroids
 		FROM centroid_df;
@@ -158,7 +158,7 @@ def run_variant_c(db: duckdb.DuckDBPyConnection, log_path: str) -> dict:
 			list_distinct(
 				list_transform(
 					centroids,
-					coord -> [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]
+					lambda coord: [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]
 				)
 			)::JSON AS centroids
 		FROM centroid_df;
@@ -225,7 +225,7 @@ def run_variant_d(db: duckdb.DuckDBPyConnection, log_path: str) -> dict:
 			list_distinct(
 				list_transform(
 					centroids,
-					coord -> [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]
+					lambda coord: [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]
 				)
 			)::JSON AS centroids
 		FROM centroid_df;

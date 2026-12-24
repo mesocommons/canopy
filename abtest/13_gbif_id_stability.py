@@ -252,7 +252,7 @@ def compare_polish_accepted_lookup(db):
 			FROM gbif WHERE status_clean = 'accepted'
 		) WHERE rn = 1;
 	""")
-	print(f"lookup option window_rank: rows={db.execute('SELECT COUNT(*) FROM accepted_window').fetchone()[0]:,} runtime={elapsed(start)}", flush=True)
+	print(f"lookup option window_rank: rows={db.execute('SELECT COUNT(*) FROM accepted_window').fetchall()[0][0]:,} runtime={elapsed(start)}", flush=True)
 	# Compare whether deterministic alternatives differ from MODE.
 	db.sql("""
 		SELECT
@@ -302,7 +302,7 @@ def compare_polish_accepted_fill(db):
 		# Execute the candidate update.
 		db.execute(sql.format(table=f"fill_{option}"))
 		# Count remaining nulls after update.
-		missing = db.execute(f"SELECT SUM((gbif_id IS NULL)::INT) FROM fill_{option};").fetchone()[0]
+		missing = db.execute(f"SELECT SUM((gbif_id IS NULL)::INT) FROM fill_{option};").fetchall()[0][0]
 		# Print result for this option.
 		print(f"accepted fill option {option}: missing_after={missing:,} runtime={elapsed(start)}", flush=True)
 	# Compare chosen IDs from all three options.
@@ -369,7 +369,7 @@ def compare_polish_generic_fill(db):
 		# Execute the candidate update.
 		db.execute(sql.format(table=f"generic_{option}"))
 		# Count remaining nulls.
-		missing = db.execute(f"SELECT SUM((gbif_id IS NULL)::INT) FROM generic_{option};").fetchone()[0]
+		missing = db.execute(f"SELECT SUM((gbif_id IS NULL)::INT) FROM generic_{option};").fetchall()[0][0]
 		# Print result for this option.
 		print(f"generic fill option {option}: missing_after={missing:,} runtime={elapsed(start)}", flush=True)
 	# Compare generic fill IDs across options.

@@ -435,7 +435,7 @@ def process_bhl(source: dict):
 		mesologger.info(f"Added BHL authors")
 		
 		# Log
-		mesologger.info(f"Loaded & enriched {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchone()[0]:,} name mentions from { source['name'] } tsv")
+		mesologger.info(f"Loaded & enriched {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchall()[0][0]:,} name mentions from { source['name'] } tsv")
 		if settings.VERBOSE:
 			db.sql(f"SELECT * FROM bhl WHERE mention_type = 'first_eastern'").show(max_rows=100)
 			db.sql(f"DESCRIBE bhl").show(max_rows=20)		

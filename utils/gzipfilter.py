@@ -1,6 +1,6 @@
 # Filter concatenated gzip members in parallel without mixing source file handling concerns
 # Load logging, filesystem, process, signal, and resource helpers for gzip filtering
-from .log import mesologger
+from .log import mesologger, mesologger_setup
 import atexit, multiprocessing, os, signal, subprocess, sys, time, uuid
 import psutil
 
@@ -28,9 +28,9 @@ def normalize(file: str):
 	if os.path.exists(cleaned): raise RuntimeError(f"Normalization output already exists {cleaned}")
 	# Stream normalized records into a separate file so failures cannot corrupt the filtered input
 	with open(cleaned, "wb") as output:
-		# Remove only commas at physical line endings while passing every other line through unchanged
+		# Strip array separators before LF or the CRLF produced by merging chunks in Windows text mode
 		result = subprocess.run(
-			["rg", ",$", "--replace", "", "--passthru", "--no-line-number", "--no-filename", "--binary", "--mmap", file],
+			["rg", r",\r?$", "--replace", "", "--passthru", "--no-line-number", "--no-filename", "--binary", "--mmap", file],
 			stdout=output,
 			stderr=subprocess.PIPE,
 		)
@@ -328,6 +328,8 @@ def parallel(archive_path, chunks, pattern, max_workers=2):
 def worker(args, result_queue):
 	"""Wrapper to handle chunk and put result in queue"""
 	try:
+		# Spawned workers do not inherit the parent process's logging handlers
+		mesologger_setup()
 		# Set up process-specific signal handler
 		def proc_sigint_handler(sig, frame):
 			# Just exit the process

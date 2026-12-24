@@ -222,8 +222,8 @@ def validate(db: duckdb.DuckDBPyConnection, source: dict):
 	if len(rows) > 0:
 		mesologger.warning(f"{source['name']} still has {len(rows):,} non-trinomial rows (more than 3 words in name_clean):")
 		result.show(max_rows=200)
-	# Check for non-alphabetic characters in name_clean
-	result = db.sql(f"SELECT {columns} FROM {source['name']} WHERE name_clean ~ '[^a-z -'']';")
+	# Preserve the whole-name diagnostic now that DuckDB's ~ matches substrings
+	result = db.sql(f"SELECT {columns} FROM {source['name']} WHERE regexp_full_match(name_clean, '[^a-z -'']');")
 	rows = result.fetchdf()
 	if len(rows) > 0:
 		mesologger.info(f"{source['name']} has {len(rows):,} rows with non-alphabetic characters in name_clean:")

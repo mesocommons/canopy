@@ -9,7 +9,7 @@
 # 		and Tropicos for bryophytes. Taxonomic and nomenclatural updates are incorporated from the WFO's Taxonomic Expert Networks (TENs) 
 # 		and the World Checklist of Vascular Plants (WCVP), facilitated by the Royal Botanic Gardens, Kew." https://wfoplantlist.org/background
 #
-#		TODO: Find best permanent download URI & format as in https://zenodo.org/records/14538251
+#		Zenodo concept 7460141 tracks the latest published WFO Plant List Darwin Core archive.
 #		TODO: Import tropicosId properly, check tplID usage
 #
 # Internal
@@ -27,7 +27,6 @@ from ..utils.queries import strip_rank_from_name, name_cleanup, find_hybrids, bu
 
 source = {
     "name": "wfo",
-    "url": "https://files.worldfloraonline.org/Files/Rhakhis_dwc/original/_uber/_uber.zip",
     "use_aria": 5,
 	"citation": '<a href="https://www.worldfloraonline.org" class="medium">World Flora Online</a>, R. f. d. Almeida, G. Anderson, G. c. Andrella, M. Anguiano, H. Antonio-domingues, W. h. Ardi, H. Atkins, J. j. Atwood, X. Aubriot, W. Baker, A. p. Balan, P. Barberá, F. Bartolucci, W. g. Berendsohn, R. j. b. Bernal, M. Bonifacino, L. Borges, J. c. Brinda, G. Brown, et al.  World Flora Online Plant List YYYY-MM. <a href="https://doi.org/10.5281/zenodo.7460141" class="medium">https://doi.org/10.5281/zenodo.7460141</a>'
 }
@@ -35,11 +34,24 @@ source = {
 # Main function called as asyncio Task from run.py
 async def update_wfo(session):
 	mesologger.info(f"############### Starting World Flora Online Update  ###############")
-	update_available = await fetch(session, source)
-	# See if we have an update and if yes process it
-	if (update_available or settings.FORCE) and not settings.DOWNLOAD_ONLY: process_wfo(source)
+	# Keep the resolved URL and timestamps specific to this run
+	current = source.copy()
+	# Resolve the latest published release only when checking for downloads
+	if settings.CHECK_FOR_DOWNLOADS:
+		# Follow the permanent WFO concept to its numbered Zenodo record
+		async with session.get('https://zenodo.org/api/records/7460141/versions/latest') as response:
+			# Stop on a failed lookup rather than selecting an unrelated archive
+			response.raise_for_status()
+			# Read the version-specific record ID
+			record = await response.json()
+		# Use the complete Darwin Core archive with the standard timestamp check
+		current['url'] = f"https://zenodo.org/api/records/{record['id']}/files/_uber.zip/content"
+	# Reuse the cached archive for process-only runs
+	update_available = await fetch(session, current)
+	# Process new or forced inputs outside download-only runs
+	if (update_available or settings.FORCE) and not settings.DOWNLOAD_ONLY: process_wfo(current)
 	# Return the source dict containing processing outcomes
-	return source
+	return current
     
 # Process a fresh source file
 def process_wfo(source: dict):

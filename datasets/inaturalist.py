@@ -114,7 +114,7 @@ def inaturalist_vernacular(zip: zipfile.ZipFile, db: duckdb.DuckDBPyConnection):
 			if language == 'und' or not re.match(r'^[a-z]{2,3}(?:[-_][A-Z]{2,3})?$', language): continue
 
 		# Lenient CSV settings required — files have unescaped quotes, missing columns etc
-		temp_df = db.read_csv(zip.open(filename), parallel=False, ignore_errors=True, strict_mode=False, null_padding=True)
+		temp_df = db.read_csv(zip.open(filename), quotechar='"', parallel=False, ignore_errors=True, strict_mode=False, null_padding=True)
 		try:
 			# Strip language to base code (zh-CN -> zh, en-GB -> en), split comma-separated names,
 			# replace colons with spaces (breaks lang:name format), strip "and allies" taxonomic noise

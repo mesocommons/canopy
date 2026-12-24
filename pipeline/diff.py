@@ -283,7 +283,7 @@ def _diff_full(db, kind, cur_path, prev_path, prev_parquet, id_col='id_raw', nam
 	for col in tracked_cols:
 		field_cases.append(f"CASE WHEN c.{col} IS DISTINCT FROM p.{col} THEN '{col}' END")
 	# Combine into a list-building expression that drops NULLs
-	fields_expr = f"list_filter([{', '.join(field_cases)}], x -> x IS NOT NULL)" if field_cases else "[]"
+	fields_expr = f"list_filter([{', '.join(field_cases)}], lambda x: x IS NOT NULL)" if field_cases else "[]"
 	# Add stable context columns to rekey matching when sources expose them
 	rekey_context_cols = [col for col in _common_columns(db, cur_path, prev_path, ['parent_raw', 'status_clean']) if col not in tracked_cols]
 	# Match source-id rekeys on tracked diff fields plus stable context so hidden parent/status flips are not collapsed

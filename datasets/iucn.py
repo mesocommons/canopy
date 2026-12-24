@@ -93,11 +93,10 @@ def process_iucn(source: dict):
 		write_to_disc(db,source)
 
 # IUCN vernacular names with aggressive cleanup for messy source data, ~21% of taxa get names
-# Note: Nov 2025 schema change swapped isPreferredName and language column positions
 def iucn_vernacular(zip: zipfile.ZipFile, db: duckdb.DuckDBPyConnection):
-	# vernacularname.txt is headerless — column order verified against meta.xml
-	vernacular_csv = db.read_csv(zip.open('vernacularname.txt'), parallel=True, header=False, null_padding=True, delimiter="\t", 
-		names=['id','isPreferredName','vernacularName','language'])
+	# The July 2026 meta.xml puts language back before vernacularName, reversing the November 2025 swap
+	vernacular_csv = db.read_csv(zip.open('vernacularname.txt'), parallel=True, header=False, null_padding=True, delimiter="\t",
+		names=['id','language','vernacularName','isPreferredName'])
 	
 	try:
 		# Clean and filter vernacular names into temp staging table
@@ -167,10 +166,9 @@ def iucn_vernacular(zip: zipfile.ZipFile, db: duckdb.DuckDBPyConnection):
 		db.execute("DROP TABLE IF EXISTS lang_iso_mapping")
 
 def iucn_status(zip: zipfile.ZipFile, db: duckdb.DuckDBPyConnection):
-	# Define the initial tsv file
-	# countryCode has all NULL values and locality either Global or NULL, occurrenceStatus either Present, NULL or Absent (148 items)
-	distribution_csv = db.read_csv(zip.open('distribution.txt'), parallel=True, header=False, delimiter="\t", 
-		names=['id','occurrenceStatus','establishmentMeans','countryCode','source','threatStatus','locality'])
+	# Match the headerless distribution fields to the July 2026 meta.xml; threatStatus stayed at index 5
+	distribution_csv = db.read_csv(zip.open('distribution.txt'), parallel=True, header=False, delimiter="\t",
+		names=['id','countryCode','locality','source','establishmentMeans','threatStatus','occurrenceStatus'])
 	# Add new columns and update them with standardized IUCN codes
 	rows = db.execute(f"""
 		ALTER TABLE iucn ADD COLUMN IF NOT EXISTS iucn_status VARCHAR;
@@ -192,6 +190,6 @@ def iucn_status(zip: zipfile.ZipFile, db: duckdb.DuckDBPyConnection):
 		FROM distribution_csv dist WHERE iucn.id_raw = dist.id;
 		
 		SELECT COUNT(*) FROM iucn WHERE iucn_status IS NOT NULL
-	""").fetchone()[0]
+	""").fetchall()[0][0]
 	# Log 
 	if rows and rows > 0: mesologger.info(f"Added iucn_status to { rows } items")

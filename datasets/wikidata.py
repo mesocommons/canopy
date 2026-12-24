@@ -128,10 +128,11 @@ def process_wikidata(source: Dict):
 				-- Core name DB IDs (population rates from ~1.4M total):
 				-- P961 IPNI 64%, strip LSID prefix
 				REPLACE(jclaims.P961[1].mainsnak.datavalue->>'$.value', 'urn:lsid:ipni.org:names:', '') AS ipni_id,
+				-- Keep the taxon when Wikidata reports 'unknown' instead of a numeric fungal ID
 				-- P1391 Fungorum 26%
-				CAST(jclaims.P1391[1].mainsnak.datavalue->>'$.value' AS UINTEGER) AS fungorum_id,
+				TRY_CAST(jclaims.P1391[1].mainsnak.datavalue->>'$.value' AS UINTEGER) AS fungorum_id,
 				-- P962 MycoBank 26%
-				CAST(jclaims.P962[1].mainsnak.datavalue->>'$.value' AS UINTEGER) AS mycobank_id,
+				TRY_CAST(jclaims.P962[1].mainsnak.datavalue->>'$.value' AS UINTEGER) AS mycobank_id,
 				-- P960 Tropicos 42%
 				CAST(jclaims.P960[1].mainsnak.datavalue->>'$.value' AS UINTEGER) AS tropicos_id,
 				-- P3151 iNaturalist 18%, regex to handle dirty values like '923164-Sanangoideae'
@@ -204,7 +205,7 @@ def process_wikidata(source: Dict):
 			ALTER TABLE wikidata ADD COLUMN IF NOT EXISTS wikispecies VARCHAR;
 			-- Build lang->title map from jsitelinks (e.g. 'en' -> 'Rosa canina')
 			UPDATE wikidata SET wikipedia_pages = (
-				SELECT map_from_entries(list_transform(list_filter(map_entries(jsitelinks), x -> x.key LIKE '%wiki'), x -> row(REPLACE(x.key, 'wiki', ''), x.value.title)))
+				SELECT map_from_entries(list_transform(list_filter(map_entries(jsitelinks), lambda x: x.key LIKE '%wiki'), lambda x: row(REPLACE(x.key, 'wiki', ''), x.value.title)))
 				FROM wikidata_parsed wp WHERE wp.id = wikidata.id_raw
 			);
 			-- count of Wikipedia language editions for this taxon
@@ -314,11 +315,11 @@ def set_flags(db: duckdb.DuckDBPyConnection, source: dict):
 			SELECT
 				id,
 				-- P279 "subclass of" — herbs, useful plants, annuals, perennials, poisonous
-				COALESCE(list_transform(jclaims.P279, x -> json_extract_string(x.mainsnak.datavalue.value, '$.id')), []) AS p279_list,
+				COALESCE(list_transform(jclaims.P279, lambda x: json_extract_string(x.mainsnak.datavalue.value, '$.id')), []) AS p279_list,
 				-- P366 "has use" — medicinal, vegetable, fruit, psychoactive
-				COALESCE(list_transform(jclaims.P366, x -> json_extract_string(x.mainsnak.datavalue.value, '$.id')), []) AS p366_list,
+				COALESCE(list_transform(jclaims.P366, lambda x: json_extract_string(x.mainsnak.datavalue.value, '$.id')), []) AS p366_list,
 				-- P789 "edibility" — edible/deadly mushroom flags
-				COALESCE(list_transform(jclaims.P789, x -> json_extract_string(x.mainsnak.datavalue.value, '$.id')), []) AS p789_list
+				COALESCE(list_transform(jclaims.P789, lambda x: json_extract_string(x.mainsnak.datavalue.value, '$.id')), []) AS p789_list
 			FROM wikidata_parsed
 		)
 		UPDATE wikidata SET
@@ -428,7 +429,7 @@ def wikidata_vernacular(db: duckdb.DuckDBPyConnection, source: dict):
 			FROM (SELECT v.language, ARRAY_AGG(v.common_name) AS names FROM vernacular v WHERE v.id = w.id_raw GROUP BY v.language)
 		);
 	""")
-	mesologger.info(f"Added {db.execute('SELECT COUNT(*) FROM vernacular').fetchone()[0]:,} vernacular names to wikidata table")
+	mesologger.info(f"Added {db.execute('SELECT COUNT(*) FROM vernacular').fetchall()[0][0]:,} vernacular names to wikidata table")
 	# Debug: check for anomalies in vernacular data
 	if settings.VERBOSE:
 		# Suspiciously long names that might be descriptions or sentences

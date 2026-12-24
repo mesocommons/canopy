@@ -150,7 +150,7 @@ def process_tropicos(sources: dict):
 					SELECT list_extract(filtered_items, 1)
 					FROM (SELECT list_filter(regexp_extract_all(name_clean, '\\b([a-z]+)\\.'), 
 			 				-- skip "st." (saint) to avoid false rank match, eg tropicos.org/name/22600183
-							x -> NOT regexp_matches(x, '^(st)\\.$')
+							lambda x: NOT regexp_matches(x, '^(st)\\.$')
 						) AS filtered_items)
 					WHERE array_length(filtered_items) > 0
 				)
@@ -168,8 +168,8 @@ def process_tropicos(sources: dict):
 		name_cleanup(db, source)
         # Check integrity
 		validate(db, source)
-		# Write to disc
-		write_to_disc(db,source)
+		# Use the newest archive timestamp so the combined parquet doesn't trigger reprocessing on every run
+		write_to_disc(db, source, filename=f"tropicos.{max(s['timestamp_download'] for s in sources)}")
 		# Close zips
 		specimen.close()
 		nonmo.close()

@@ -88,10 +88,8 @@ def parent_raw_authorities(db):
 	pool = []
 	# Match production parent_raw vote authorities.
 	for authority in fuse_pipeline.core_authorities:
-		# Check whether this source table has parent_raw.
-		row = db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{authority}' AND column_name = 'parent_raw'").fetchone()
 		# Include authorities with parent_raw only.
-		if row is not None: pool.append(authority)
+		if 'parent_raw' in db.table(authority).columns: pool.append(authority)
 	# Return ordered production pool.
 	return pool
 
@@ -199,7 +197,7 @@ def print_pairwise(db, strategies):
 				LEFT JOIN meso_{left} pl ON l.parent_consensus = pl.id_meso
 				LEFT JOIN meso_{right} pr ON r.parent_consensus = pr.id_meso
 				WHERE l.parent_consensus IS DISTINCT FROM r.parent_consensus;
-			""").fetchone()
+			""").fetchall()[0]
 			# Print pair result.
 			print(f"{left} vs {right}: changed={row[0]:,} same_parent_name={row[1]:,} different_parent_name={row[2]:,}", flush=True)
 

@@ -272,7 +272,7 @@ def print_pairwise(db, strategies):
 				FROM choice_{left} l
 				JOIN choice_{right} r USING (name_consensus)
 				WHERE l.canonical_id IS DISTINCT FROM r.canonical_id;
-			""").fetchone()[0]
+			""").fetchall()[0][0]
 			# Print pair result.
 			print(f"{left} vs {right}: {count:,} parent-name choices differ", flush=True)
 

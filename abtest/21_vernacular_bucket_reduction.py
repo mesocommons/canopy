@@ -103,7 +103,7 @@ def build_merged_vernacular(db):
 	# Merge both pools, lowercase everything and drop names identical to the scientific name.
 	db.execute("""
 		CREATE TEMP TABLE base_vernacular AS
-		SELECT id_meso, name_consensus, lang, list_filter(list_transform(flatten(array_agg(names)), x -> lower(x)), x -> x != name_consensus) AS names
+		SELECT id_meso, name_consensus, lang, list_filter(list_transform(flatten(array_agg(names)), lambda x: lower(x)), lambda x: x != name_consensus) AS names
 		FROM (
 			SELECT id_meso, name_consensus, lang, names FROM quality_vernacular
 			UNION ALL
@@ -168,9 +168,9 @@ def run_variant(db, table, variant):
 			UPDATE {table} SET names = flatten(
 				list_transform(
 					-- Order distinct names by negative count so the most frequent leads, alphabetical on ties
-					list_sort(list_transform(list_distinct(names), x -> {{'c': -len(list_filter(names, y -> y = x)), 'n': x}})),
+					list_sort(list_transform(list_distinct(names), lambda x: {{'c': -len(list_filter(names, lambda y: y = x)), 'n': x}})),
 					-- Re-expand each distinct name back to its original number of occurrences
-					s -> list_transform(range(len(list_filter(names, y -> y = s.n))), i -> s.n)
+					lambda s: list_transform(range(len(list_filter(names, lambda y: y = s.n))), lambda i: s.n)
 				)
 			) WHERE process
 		""")
@@ -181,7 +181,7 @@ def run_variant(db, table, variant):
 		# Current production builds the bucket with list_distinct, which destroys occurrence counts.
 		if variant == 'current':
 			# Seed the bucket and dedupe it, losing every count in the process.
-			db.execute(f"UPDATE {table} SET bucket = list_distinct([names[1]] || list_filter(names, x -> levenshtein(names[1],x) < 3)) WHERE process")
+			db.execute(f"UPDATE {table} SET bucket = list_distinct([names[1]] || list_filter(names, lambda x: levenshtein(names[1],x) < 3)) WHERE process")
 			# Pick the winner from a list where every candidate now has count one.
 			db.execute(f"UPDATE {table} SET most_common = list_mode(bucket) WHERE process")
 			# Guard the rewrite on raw bucket length as production does.
@@ -189,7 +189,7 @@ def run_variant(db, table, variant):
 		# Proposed keeps occurrences in the bucket so mode can actually rank by frequency.
 		else:
 			# Keep every occurrence, and rely on levenshtein(seed,seed)=0 to include the seed itself.
-			db.execute(f"UPDATE {table} SET bucket = list_filter(names, x -> levenshtein(names[1],x) < 3) WHERE process")
+			db.execute(f"UPDATE {table} SET bucket = list_filter(names, lambda x: levenshtein(names[1],x) < 3) WHERE process")
 			# The sorted variant's seed is already the bucket's most frequent member, so no mode is needed.
 			if variant == 'sorted': db.execute(f"UPDATE {table} SET most_common = names[1] WHERE process")
 			# Otherwise take the mode of the sorted multiset, which breaks frequency ties alphabetically.
@@ -198,8 +198,8 @@ def run_variant(db, table, variant):
 			guard = "len(list_distinct(bucket)) > 1"
 		# Consume the bucket and rewrite its members in the target list to the winner.
 		db.execute(f"""UPDATE {table} SET
-			names = list_filter(names, x -> NOT list_contains(bucket, x)),
-			target = CASE WHEN {guard} THEN list_transform(target, x -> CASE WHEN list_contains(bucket, x) THEN most_common ELSE x END)
+			names = list_filter(names, lambda x: NOT list_contains(bucket, x)),
+			target = CASE WHEN {guard} THEN list_transform(target, lambda x: CASE WHEN list_contains(bucket, x) THEN most_common ELSE x END)
 					 ELSE target
 					 END
 			WHERE process
@@ -239,7 +239,7 @@ def score_variant(db, table):
 			SELECT
 				*,
 				-- Occurrences of the winning name in the final list
-				len(list_filter(final_names, y -> y = final_top)) AS top_count,
+				len(list_filter(final_names, lambda y: y = final_top)) AS top_count,
 				-- Did the most frequent raw name survive the rewrite at all
 				list_contains(final_names, raw_top) AS raw_top_survives
 			FROM scored
@@ -251,7 +251,7 @@ def score_variant(db, table):
 			-- Softer failure: the dominant raw name survived but no longer ranks first
 			COUNT(*) FILTER (WHERE raw_top_survives AND final_top != raw_top) AS raw_top_demoted,
 			-- Fragility: rank one is a dead heat, so a single extra occurrence upstream flips it
-			COUNT(*) FILTER (WHERE len(list_filter(list_distinct(final_names), x -> len(list_filter(final_names, y -> y = x)) = top_count)) > 1) AS top_is_tied
+			COUNT(*) FILTER (WHERE len(list_filter(list_distinct(final_names), lambda x: len(list_filter(final_names, lambda y: y = x)) = top_count)) > 1) AS top_is_tied
 		FROM counted;
 	""").fetchone()
 
@@ -268,12 +268,12 @@ def score_stability(db, left, right):
 		FROM (
 			SELECT id_meso, lang, list_mode(list_sort(names)) AS top,
 				-- Rebuild the published shape: unique names ranked by occurrence, capped at ten
-				list_transform(list_sort(list_transform(list_distinct(names), x -> {{'c': -len(list_filter(names, y -> y = x)), 'n': x}})), s -> s.n)[1:10] AS top10
+				list_transform(list_sort(list_transform(list_distinct(names), lambda x: {{'c': -len(list_filter(names, lambda y: y = x)), 'n': x}})), lambda s: s.n)[1:10] AS top10
 			FROM {left}
 		) l
 		JOIN (
 			SELECT id_meso, lang, list_mode(list_sort(names)) AS top,
-				list_transform(list_sort(list_transform(list_distinct(names), x -> {{'c': -len(list_filter(names, y -> y = x)), 'n': x}})), s -> s.n)[1:10] AS top10
+				list_transform(list_sort(list_transform(list_distinct(names), lambda x: {{'c': -len(list_filter(names, lambda y: y = x)), 'n': x}})), lambda s: s.n)[1:10] AS top10
 			FROM {right}
 		) r USING (id_meso, lang);
 	""").fetchone()
@@ -307,7 +307,7 @@ def print_sample(db, tables, genus):
 		print(f"\n  {name}")
 		# Show the raw multiset counts that go into the reduction.
 		raw = db.execute(f"""
-			SELECT list_transform(list_sort(list_transform(list_distinct(names), x -> {{'c': -len(list_filter(names, y -> y = x)), 'n': x}})), s -> concat(s.n, ' x', -s.c))
+			SELECT list_transform(list_sort(list_transform(list_distinct(names), lambda x: {{'c': -len(list_filter(names, lambda y: y = x)), 'n': x}})), lambda s: concat(s.n, ' x', -s.c))
 			FROM base_vernacular WHERE id_meso = ? AND lang = 'en'
 		""", [id_meso]).fetchone()[0]
 		# Print the raw occurrence counts so the reduction can be judged against them.
@@ -316,7 +316,7 @@ def print_sample(db, tables, genus):
 		for variant, table in tables.items():
 			# Rebuild the exact published shape for this taxon.
 			out = db.execute(f"""
-				SELECT list_transform(list_sort(list_transform(list_distinct(names), x -> {{'c': -len(list_filter(names, y -> y = x)), 'n': x}})), s -> s.n)[1:10]
+				SELECT list_transform(list_sort(list_transform(list_distinct(names), lambda x: {{'c': -len(list_filter(names, lambda y: y = x)), 'n': x}})), lambda s: s.n)[1:10]
 				FROM {table} WHERE id_meso = ? AND lang = 'en'
 			""", [id_meso]).fetchone()[0]
 			# Show the winner separately because it becomes common_name.
@@ -339,7 +339,7 @@ def print_sentinels(db, tables):
 		print(f"\n  {name}  ({pinned[0]})")
 		# Show the raw occurrence counts the reduction has to work from.
 		raw = db.execute("""
-			SELECT list_transform(list_sort(list_transform(list_distinct(names), x -> {'c': -len(list_filter(names, y -> y = x)), 'n': x})), s -> concat(s.n, ' x', -s.c))
+			SELECT list_transform(list_sort(list_transform(list_distinct(names), lambda x: {'c': -len(list_filter(names, lambda y: y = x)), 'n': x})), lambda s: concat(s.n, ' x', -s.c))
 			FROM base_vernacular WHERE id_meso = ? AND lang = 'en'
 		""", [pinned[0]]).fetchone()[0]
 		# Print the raw counts so each variant's winner can be judged against them.
@@ -348,7 +348,7 @@ def print_sentinels(db, tables):
 		for variant, table in tables.items():
 			# Fetch the published English list for the pinned row.
 			row = db.execute(f"""
-				SELECT list_transform(list_sort(list_transform(list_distinct(names), x -> {{'c': -len(list_filter(names, y -> y = x)), 'n': x}})), s -> s.n)[1:10]
+				SELECT list_transform(list_sort(list_transform(list_distinct(names), lambda x: {{'c': -len(list_filter(names, lambda y: y = x)), 'n': x}})), lambda s: s.n)[1:10]
 				FROM {table} WHERE id_meso = ? AND lang = 'en'
 			""", [pinned[0]]).fetchone()
 			# Print the winner and the rest of the published list.

@@ -90,7 +90,7 @@ def status_aware_parent_vote(results, db, column, authorities=None):
 	# Build source-specific parent vote columns.
 	for authority in authorities:
 		# Skip authorities without parent_raw.
-		if db.sql(f"SELECT column_name FROM information_schema.columns WHERE table_name = '{authority}' AND column_name = 'parent_raw'").fetchone() is None: continue
+		if 'parent_raw' not in db.table(authority).columns: continue
 		# Keep this authority in vote order.
 		pool.append(authority)
 		# Add authority-specific parent UUID column.
@@ -221,7 +221,7 @@ def print_pairwise(db, left, right):
 			(SELECT COUNT(*) FROM right_names LEFT JOIN left_names USING(name_consensus) WHERE left_names.name_consensus IS NULL) AS added,
 			(SELECT COUNT(*) FROM left_names LEFT JOIN right_names USING(name_consensus) WHERE right_names.name_consensus IS NULL) AS deleted,
 			(SELECT COUNT(*) FROM left_names JOIN right_names USING(name_consensus)) AS common;
-	""").fetchone()
+	""").fetchall()[0]
 	# Print compact pairwise line.
 	print(
 		f"{left} vs {right}: accepted_changed={row[1]:,} accepted_by_changed={row[2]:,} synonym_changed={row[3]:,} "

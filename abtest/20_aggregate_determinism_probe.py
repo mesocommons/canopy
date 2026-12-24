@@ -261,7 +261,7 @@ def cmd_locate(args):
 			SELECT
 				{flip_exprs}
 			FROM a JOIN b USING (name_consensus, kingdom);
-		""").fetchone()
+		""").fetchall()[0]
 		# Aggregate flip totals by aggregate class for the headline attribution.
 		by_class = {}
 		# Pair column names with flip counts in declaration order.

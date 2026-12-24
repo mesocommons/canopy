@@ -445,7 +445,7 @@ def resolve_occurrence_taxonkeys(db: duckdb.DuckDBPyConnection):
 		""")
 		# Optionally collect mapped row count in verbose mode only to avoid an extra full scan
 		if settings.VERBOSE:
-			mapped_count = db.execute("SELECT COUNT(*) FROM occurrences WHERE synonym_for IS NOT NULL").fetchone()[0]
+			mapped_count = db.execute("SELECT COUNT(*) FROM occurrences WHERE synonym_for IS NOT NULL").fetchall()[0][0]
 			mesologger.info(f"Mapped {mapped_count:,} occurrence rows to accepted GBIF synonym targets")
 		# Otherwise keep log lightweight for large daily runs
 		else: mesologger.info("Mapped synonym occurrence keys to accepted GBIF targets")
@@ -463,7 +463,7 @@ def process_incremental_update(manifest,filename):
 		# Use shared function to get updates
 		extract_from_zip(zip,db)
 		# Check if we even have any new occurrences
-		new_occurrences = db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]
+		new_occurrences = db.execute("SELECT COUNT(*) FROM occurrences").fetchall()[0][0]
 		if not new_occurrences or new_occurrences == 0:
 			mesologger.info(f"No new occurrences in incremental update")		
 		# Otherwise process them	
@@ -512,11 +512,11 @@ def process_incremental_update(manifest,filename):
 				SELECT * FROM occurrences AS source
 				WHERE NOT EXISTS (SELECT 1 FROM existing_occurrences AS target WHERE target.id = source.id);
 			""")
-			mesologger.info(f"Added {db.execute("SELECT COUNT(*) FROM existing_occurrences").fetchone()[0]-count:,} new occurrences")
+			mesologger.info(f"Added {db.execute("SELECT COUNT(*) FROM existing_occurrences").fetchall()[0][0]-count:,} new occurrences")
 			# Check data
 			if settings.VERBOSE: db.sql("SELECT * FROM occurrences").show(max_rows=200)
 			# Write to disc using COPY as write_parquet() doesn't do geoparquet well
-			db.sql(f"""COPY existing_occurrences TO '{os.path.join(GEO_DIR, "occurrences.parquet")}';""")
+			db.execute(f"""COPY existing_occurrences TO '{os.path.join(GEO_DIR, "occurrences.parquet")}';""")
 			# Upload refreshed rolling occurrence parquet to S3 when backend is active
 			if storage.is_s3(): storage.upload(os.path.join(GEO_DIR, 'occurrences.parquet'))
 			mesologger.info(f"Wrote updated occurrences.parquet to {GEO_DIR}")
@@ -538,7 +538,7 @@ def distill_occurrences():
 		# Use shared function
 		extract_from_zip(zip,db)
 		# Write to disc using COPY as write_parquet() doesn't do geoparquet well
-		db.sql(f"""COPY occurrences TO '{os.path.join(GEO_DIR, "occurrences.parquet")}';""")
+		db.execute(f"""COPY occurrences TO '{os.path.join(GEO_DIR, "occurrences.parquet")}';""")
 		# Upload freshly distilled rolling occurrence parquet to S3 when backend is active
 		if storage.is_s3(): storage.upload(os.path.join(GEO_DIR, 'occurrences.parquet'))
 		mesologger.info(f"Wrote occurrences.parquet to {GEO_DIR}")

@@ -439,7 +439,7 @@ def build_habitat_species_up_guarded(occurrence_rolled: pl.DataFrame, parentage:
 				JOIN high_parentage h ON f.gbif_id = h.gbif_id;
 			""")
 			# Count joined rows to detect recursion completion
-			joined_rows = db.execute("SELECT COUNT(*) FROM joined").fetchone()[0]
+			joined_rows = db.execute("SELECT COUNT(*) FROM joined").fetchall()[0][0]
 			# Stop once no new parent rows are produced
 			if not joined_rows: break
 			# Aggregate one parent level while preserving guarded merge keys and anchor centers
@@ -477,7 +477,7 @@ def build_habitat_species_up_guarded(occurrence_rolled: pl.DataFrame, parentage:
 			mesologger.info(f"High rollup level {level}: propagated {joined_rows:,} rows in {level_secs:.1f}s")
 		# Build final habitat table: species seeds + guarded propagated parent rows
 		step_t0 = datetime.now(timezone.utc)
-		habitat_points = db.execute("""
+		habitat_points = db.sql("""
 			SELECT gbif_id, tile_id, center_lng, center_lat, count
 			FROM seed_habitat
 			UNION ALL
@@ -545,7 +545,7 @@ def medians_from_elevation_bins(all_bins: pl.DataFrame) -> pl.DataFrame:
 		# Register profile bins in DuckDB
 		db.register('elevation_bins_df', all_bins.to_arrow())
 		# Compute weighted median elevation from binned occurrence counts per taxon
-		result = db.execute("""
+		result = db.sql("""
 			WITH ordered AS (
 				-- Running cumulative count per taxon, bins ascending by elevation
 				SELECT gbif_id, elevation_bin, bin_count,
@@ -1038,7 +1038,7 @@ def package_data_from_parquet(release: dict, habitat_path: str, centroids_path: 
 			db.execute(f"""
 				COPY (
 					WITH habitat_part AS (SELECT gbif_id, array_agg(struct_pack(lng := center_lng, lat := center_lat, occ := count) ORDER BY CASE WHEN count < 20 THEN 1 ELSE 0 END, count DESC)::JSON AS habitat, max(count) AS max, avg(count) AS avg, sum(count) AS observations FROM habitat_work GROUP BY gbif_id),
-					centroid_clean AS (SELECT gbif_id, list_distinct(list_transform(centroids, coord -> [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]))::JSON AS centroids FROM read_parquet('{centroids_path_sql}') WHERE abs(hash(gbif_id)) % {PACKAGE_PARTITIONS} = {part}),
+					centroid_clean AS (SELECT gbif_id, list_distinct(list_transform(centroids, lambda coord: [coord[1]::DECIMAL(8,4), coord[2]::DECIMAL(8,4)]))::JSON AS centroids FROM read_parquet('{centroids_path_sql}') WHERE abs(hash(gbif_id)) % {PACKAGE_PARTITIONS} = {part}),
 					elevation_profile_clean AS (SELECT gbif_id, array_agg(struct_pack(elevation := elevation_bin, occ := bin_count) ORDER BY elevation_bin)::JSON AS elevation_profile FROM read_parquet('{elevation_bins_path_sql}') WHERE abs(hash(gbif_id)) % {PACKAGE_PARTITIONS} = {part} GROUP BY gbif_id),
 					elevation_medians_clean AS (SELECT gbif_id, cast(elevation AS SMALLINT) AS elevation FROM read_parquet('{elevation_medians_path_sql}') WHERE abs(hash(gbif_id)) % {PACKAGE_PARTITIONS} = {part})
 					SELECT h.gbif_id, h.habitat, h.max, h.avg, h.observations, c.centroids, m.elevation, ep.elevation_profile

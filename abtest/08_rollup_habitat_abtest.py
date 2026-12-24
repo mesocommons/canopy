@@ -298,7 +298,7 @@ def medians_from_bins(all_bins: pl.DataFrame) -> pl.DataFrame:
 		# Register bin table from polars arrow
 		db.register("bins", all_bins.to_arrow())
 		# Compute first bin reaching half cumulative count per taxon
-		result = db.execute("""
+		result = db.sql("""
 			WITH ordered AS (
 				SELECT
 					gbif_id,
