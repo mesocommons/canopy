@@ -1,35 +1,16 @@
-#
-# 		The Catalogue of Life
-#
-# 		An assembly of expert-based global species checklists with the aim to build a comprehensive catalogue of
-# 		all known species of organisms on Earth. Continuous progress is made towards completion, but for now, it probably
-# 		includes just over 80% of the world's known species. The Catalogue of Life estimates 2.3M extant species on the
-# 		planet recognised by taxonomists at present time. This means that for many groups it continues to be deficient,
-# 		and users may notice that many species are still missing from the Catalogue.
-#
-# 		### What's new in March 2025 edition? #### New global checklist:
-# 		* WoRMS Mysidacea: World List of Lophogastrida, Stygiomysida and Mysida replaced order Mysida from ITIS and added new global checklists for crustacean orders Stygiomysida and †Pygocephalomorpha
-#
-# 		#### 88 checklists have been updated:
-# 		* 3i Auchenorrhyncha * Alucitoidea * GLI * ITIS * Pterophoroidea * Scarabs * SF Aphid * SF Chrysididae * SF Coreoidea
-# 		* SF Dermaptera * SF Isoptera * SF Lygaeoidea * SF Mantodea * SF Orthoptera * SF Phasmida * SF Plecoptera * SF Psocodea
-# 		* Tortricid.net * WCO * WOL * World Ferns * World Plants * WSC (a new import via API) * WoRMS, 65 checklists
-#
-# 		#### Other changes: * Systema Dipterorum ver. 5.6 of Dec 2024 and ReptileDB of Mar 2024 re-synced.
-#
-# 		Operational note (2026-04): CoL publishes roughly monthly releases (recent ~22-41 day spacing, median ~29 days)
-# 		through ChecklistBank with explicit release metadata, quality markers, and governance roles. References:
-# 		https://api.checklistbank.org/dataset/3 (working project), https://api.checklistbank.org/dataset/314909 (COL26.4),
-# 		https://raw.githubusercontent.com/CatalogueOfLife/data/master/release-config.yaml (release config + governance notes),
-# 		and the governance principles paper https://link.springer.com/article/10.1007/s13127-021-00516-w.
-#
-# 		Data policy here stays conservative for year voting inputs: keep CoL year extraction narrow and high-confidence for fuse,
-# 		while treating broader publication-year hints as optional future side signals (separate columns) to avoid swaying consensus.
+# Catalogue of Life Base combines expert checklists into a curated taxonomy.
+# Import the latest Base independently of the XR release selected by GBIF.
+# ChecklistBank publishes numbered releases roughly monthly. The working project is not a release.
+# Working project: https://api.checklistbank.org/dataset/3
+# Example release: https://api.checklistbank.org/dataset/314909 (COL26.4)
+# Release configuration: https://raw.githubusercontent.com/CatalogueOfLife/data/master/release-config.yaml
+# Governance: https://link.springer.com/article/10.1007/s13127-021-00516-w
+# Only use explicit publication years and strict fallbacks because the year affects Meso identity.
 
 source = {
-    "name": "col",
-    "url": "https://download.checklistbank.org/col/latest_coldp.zip",
-	"citation": '<a href="https://www.catalogueoflife.org/" class="medium">Catalogue of Life</a>, Bánki, O., Roskov, Y., Döring, M., Ower, G., Hernández Robles, D. R., Plata Corredor, C. A., Stjernegaard Jeppesen, T., Örn, A., Pape, T., Hobern, D., Garnett, S., Little, H., DeWalt, R. E., Ma, K., Miller, J., & Orrell, T. Catalogue of Life (working draft). Version YYYY-MM-DD. The Catalogue of Life Partnership. <a href="https://www.checklistbank.org/dataset/308619" class="medium">https://www.checklistbank.org/dataset/308619</a>'
+	'name': 'col',
+	'url': 'https://download.checklistbank.org/col/latest_coldp.zip',
+	'citation': 'Catalogue of Life Base Release, YYYY-MM-DD',
 }
 
 # Internal
@@ -37,8 +18,11 @@ from ..utils.log import mesologger
 from .. import SRC_DIR, TMP_DIR, settings
 
 # File handling
-import os, re, unicodedata, zipfile
+import html, os, re, unicodedata, zipfile
+from ..utils.downloader import get_local_source_file
 from ..utils.filehandlers import fetch
+from ..utils.s3 import storage
+from ..utils.state import get_source_state, update_source_state
 
 # DB
 import duckdb
@@ -47,58 +31,56 @@ from ..utils.queries import publication_filter, name_cleanup, find_hybrids, buil
 # Import shared WGSRPD lookup mapping from canopy config schema
 from ..config.schema import WGSRPDLOOKUP
 
-# Main function called as asyncio Task from run.py
+# Fetch curated Base and keep its citation tied to the downloaded archive
 async def update_col(session):
-	mesologger.info(f"############### Updating Catalogue of Life ###############")
-	update_available = await fetch(session, source)
-	# See if we have an update and if yes process it
-	if (update_available or settings.FORCE) and not settings.DOWNLOAD_ONLY: process_col(source)
-	# Return the source dict containing processing outcomes
-	return source
-
-# Enrich both ColDP sources from the same native and regional distribution data
-def add_coldp_distributions(archive, db, target):
-	# New releases mix numeric area identifiers and text codes
-	distribution_tsv = db.read_csv(archive.open('Distribution.tsv'), parallel=True, null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:areaID': 'VARCHAR', 'col:taxonID': 'VARCHAR'})
-	# Materialize once for text resolution and habitat aggregation
-	db.execute('CREATE TEMP TABLE col_distribution AS SELECT * FROM distribution_tsv')
-	# Build the small normalized name lookup before resolving free text
-	db.execute('CREATE TEMP TABLE col_name_lookup(normalized_name VARCHAR, location_code VARCHAR)')
-	# Store unique geographic names with the most specific useful codes
-	db.executemany('INSERT INTO col_name_lookup VALUES (?, ?)', list(build_wgsrpd_name_lookup().items()))
-	# Resolve text areas to the same codes used by the other sources
-	create_col_area_lookup(db, target)
-	# Keep native status distinct from general presence
-	apply_col_habitats(db, target)
-	# Report mapped coverage rather than raw distribution counts
-	native, regions = db.execute(f'SELECT count(native_to), count(regions) FROM {target}').fetchall()[0]
-	mesologger.info(f'Added native habitats to {native:,} and regions to {regions:,} {target} usages')
-
-# Keep the reference schema explicit even when sparse DOI records occur late in the file
-def coldp_references(archive, db):
-	# Earlier releases used a JSON array rather than JSON Lines
-	filename = 'reference.jsonl' if 'reference.jsonl' in archive.namelist() else 'reference.json'
-	# Project only the fields consumed by publication and year extraction
-	return db.read_json(archive.open(filename), columns={
-		'id': 'VARCHAR', 'issued': 'STRUCT("date-parts" BIGINT[][], literal VARCHAR)',
-		'title': 'VARCHAR', 'container-title': 'VARCHAR', 'DOI': 'VARCHAR',
-	})
+	# Mark the start of Base processing separately from GBIF XR
+	mesologger.info("############### Updating Catalogue of Life ###############")
+	# Keep release metadata local to this run
+	current = source.copy()
+	# Restore the citation before fetch records an unchanged or offline run
+	stored = get_source_state(current['name']) or {}
+	# Reuse the numbered release only for the same Base archive
+	if stored.get('clb_dataset_key') and stored.get('latest_download') == get_local_source_file(current['name']):
+		# The rolling Base filename does not include its ChecklistBank release number
+		current['clb_dataset_key'] = stored['clb_dataset_key']
+		# Reuse the official authors and DOI without another API request
+		current['citation'] = stored['citation']
+	# Capture the release key before the download host removes its local ZIP
+	current['download_metadata'] = col_download_metadata
+	# Use the normal download and processing timestamps for Base
+	update_available = await fetch(session, current)
+	# Keep the download callback out of release metadata
+	current.pop('download_metadata')
+	# Backfill existing archives that predate automatic citations
+	if settings.CHECK_FOR_DOWNLOADS and current.get('latest_download') and not current.get('clb_dataset_key'):
+		# Only retrieve the ZIP when the original download did not record its key
+		path = storage.ensure_local(os.path.join(SRC_DIR, current['latest_download']), SRC_DIR)
+		# Use the same metadata reader as a fresh download
+		current.update(await col_download_metadata(session, path))
+		# Save the citation even when no parquet needs rebuilding
+		update_source_state(current)
+	# Only process new or explicitly requested archives
+	if (update_available or settings.FORCE) and not settings.DOWNLOAD_ONLY: process_col(current)
+	# Include the archive identity and citation even when the parquet was reused
+	return current
 
 # Keep Base scoped to accepted usages even when newer exports give synonyms a kingdom
 def process_col(source: dict):
 	# Resolve local source path (already ensured by fetch in S3 mode)
 	source_path = source.get('local_path') or f"{SRC_DIR}/{source['latest_download']}"
-	# Load zipfile and duckdb
+	# Keep all extension reads tied to the selected Base archive
 	with zipfile.ZipFile(source_path, 'r') as zip, duckdb.connect(':memory:') as db:
 		# Route DuckDB spill files to canopy temp directory
 		db.execute(f"SET temp_directory = '{TMP_DIR}'")
-		# Load TSVs — quotechar='\0' disables quoting (CoL fields contain unescaped quotes)
-		# Force mixed-form authorship year column to VARCHAR to avoid BIGINT inference/binder failures
-		name_tsv = db.read_csv(zip.open('NameUsage.tsv'),parallel=True,null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:ID': 'VARCHAR', 'col:parentID': 'VARCHAR', 'col:combinationAuthorshipYear': 'VARCHAR'})
-		vernacular_tsv = db.read_csv(zip.open('VernacularName.tsv'),parallel=True,null_padding=True, delimiter='\t', quotechar='\0')
+		# Disable quoting for unescaped quotes. Read mixed IDs and year ranges as text.
+		name_tsv = db.read_csv(zip.open('NameUsage.tsv'), parallel=True, null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:ID': 'VARCHAR', 'col:parentID': 'VARCHAR', 'col:combinationAuthorshipYear': 'VARCHAR'})
+		# Read common names separately so multiple languages cannot multiply taxon rows
+		vernacular_tsv = db.read_csv(zip.open('VernacularName.tsv'), parallel=True, null_padding=True, delimiter='\t', quotechar='\0')
 		# Load typed publication evidence from the matching release
 		reference_json = coldp_references(zip, db)
-		mesologger.info(f"""{source['name']} archive unzipped""")
+		# Mark the start of the taxonomic projection in the source log
+		mesologger.info(f"{source['name']} archive unzipped")
+		# Keep accepted plant and fungal usages, including the two kingdom roots
 		db.execute(f"""
 			CREATE TABLE col AS SELECT
 				-- CoL taxon ID, ~633k rows after kingdom filter
@@ -111,7 +93,7 @@ def process_col(source: dict):
 			 	"col:authorship" AS author_raw,
 				-- 16 ranks, species ~544k dominant
 			 	"col:rank" AS rank_raw,
-				-- 2 kingdoms: plantae ~463k, fungi ~170k
+				-- Kingdom roots can lack a kingdom field, so use their own scientific names
 				lower(CASE WHEN "col:rank" = 'kingdom' THEN "col:scientificName" ELSE "col:kingdom" END) AS kingdom,
 				-- 22 phyla, ~99% populated
 				lower("col:phylum") AS phylum,
@@ -131,7 +113,7 @@ def process_col(source: dict):
 				lower("col:genus") AS genus,
 				-- ~22k distinct epithets, only ~52k populated (infraspecific taxa)
 				lower("col:species") AS species,
-				-- fallback year, reference.json year preferred
+				-- Use a combination year only if the reference lacks an issue year
 				CAST(NULLIF(regexp_extract("col:combinationAuthorshipYear", '\\d{{4}}', 0), '') AS USMALLINT) AS year,
 				-- notho marks hybrids, ~9k rows
 			 	CAST ("col:notho" IS NOT NULL AS BOOLEAN) AS hybrid,
@@ -142,13 +124,15 @@ def process_col(source: dict):
 				-- external URLs: IPNI, Fungorum, Tropicos, WFO
 				"col:link" AS link_raw
 			FROM name_tsv n
+			-- Kingdom alone cannot exclude synonyms in recent Base releases
 			WHERE "col:status" IN ('accepted','provisionally accepted')
 			AND lower(CASE WHEN "col:rank" = 'kingdom' THEN "col:scientificName" ELSE "col:kingdom" END) IN ('plantae','fungi')
 		""")
-		mesologger.info(f"Loaded {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchall()[0][0]:,} plants & fungi from { source['name'] }")
+		# Count the scoped records before attaching any extension data
+		mesologger.info(f"Loaded {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchall()[0][0]:,} plants & fungi from {source['name']}")
 		# Map Base and XR distribution records consistently
 		add_coldp_distributions(zip, db, 'col')
-		# Enrich from reference.json: year, publication name, BHL title ID
+		# Resolve publication details from the name reference, not the taxon identifier
 		db.execute(f"""
 			ALTER TABLE col ADD COLUMN publication_short VARCHAR;
 			ALTER TABLE col ADD COLUMN bhl_title UINTEGER;
@@ -166,20 +150,51 @@ def process_col(source: dict):
 				bhl_title = NULLIF(REGEXP_EXTRACT(lower(r.DOI), 'bhl\\.title\\.(\\d+)', 1),'')
 			FROM name_tsv n JOIN reference_json r ON n."col:nameReferenceID" = r.id WHERE n."col:ID" = col.id_raw;
 		""")
-		mesologger.info(f"Added {db.execute('SELECT COUNT(publication_short) FROM ' + source['name']).fetchall()[0][0]:,} publications to { source['name'] }")
-		# Add vernacular names from CoL VernacularName.tsv
+		# Report how many records have a usable publication label
+		mesologger.info(f"Added {db.execute('SELECT COUNT(publication_short) FROM ' + source['name']).fetchall()[0][0]:,} publications to {source['name']}")
+		# Use the same language mapping as the XR processor
 		coldp_vernacular(vernacular_tsv, db, source)
-		find_hybrids(db,source)
-		# Generic cleanup
-		name_cleanup(db,source)
-		# Build ranks
-		build_rank_and_status(db,source)
-		# Extract external/source IDs
-		external_col_ids(db,source)
-		# Final validation
-		validate(db,source)
-		# Write to disc
-		write_to_disc(db,source)
+		# Capture the hybrid marker before name cleanup removes it
+		find_hybrids(db, source)
+		# Normalize scientific names for matching across checklists
+		name_cleanup(db, source)
+		# Translate Base ranks and statuses into the values used by fuse
+		build_rank_and_status(db, source)
+		# Preserve links to other authorities before discarding the raw URLs
+		external_col_ids(db, source)
+		# Report malformed names in the final projection
+		validate(db, source)
+		# Save the normalized Base independently of the GBIF matcher release
+		write_to_disc(db, source)
+
+# Keep the reference schema explicit even when sparse DOI records occur late in the file
+def coldp_references(archive, db):
+	# Earlier releases used a JSON array rather than JSON Lines
+	filename = 'reference.jsonl' if 'reference.jsonl' in archive.namelist() else 'reference.json'
+	# Project only the fields consumed by publication and year extraction
+	return db.read_json(archive.open(filename), columns={
+		'id': 'VARCHAR', 'issued': 'STRUCT("date-parts" BIGINT[][], literal VARCHAR)',
+		'title': 'VARCHAR', 'container-title': 'VARCHAR', 'DOI': 'VARCHAR',
+	})
+
+# Enrich both ColDP sources from the same native and regional distribution data
+def add_coldp_distributions(archive, db, target):
+	# New releases mix numeric area identifiers and text codes
+	distribution_tsv = db.read_csv(archive.open('Distribution.tsv'), parallel=True, null_padding=True, delimiter='\t', quotechar='\0', dtype={'col:areaID': 'VARCHAR', 'col:taxonID': 'VARCHAR'})
+	# Materialize once for text resolution and habitat aggregation
+	db.execute('CREATE TEMP TABLE col_distribution AS SELECT * FROM distribution_tsv')
+	# Build the small normalized name lookup before resolving free text
+	db.execute('CREATE TEMP TABLE col_name_lookup(normalized_name VARCHAR, location_code VARCHAR)')
+	# Store unique geographic names with the most specific useful codes
+	db.executemany('INSERT INTO col_name_lookup VALUES (?, ?)', list(build_wgsrpd_name_lookup().items()))
+	# Resolve text areas to the same codes used by the other sources
+	create_col_area_lookup(db, target)
+	# Keep native status distinct from general presence
+	apply_col_habitats(db, target)
+	# Report mapped coverage rather than raw distribution counts
+	native, regions = db.execute(f'SELECT count(native_to), count(regions) FROM {target}').fetchall()[0]
+	# Identify which release supplied the distribution records
+	mesologger.info(f'Added native habitats to {native:,} and regions to {regions:,} {target} usages')
 
 # Extract external IDs from link_raw URLs into dedicated columns, then drop link_raw
 def external_col_ids(db: duckdb.DuckDBPyConnection, source: dict):
@@ -189,6 +204,7 @@ def external_col_ids(db: duckdb.DuckDBPyConnection, source: dict):
 		UPDATE col SET fungorum_id = REGEXP_EXTRACT(link_raw, '(?:https?://)?www\\.indexfungorum\\.org/Names/NamesRecord\\.asp\\?RecordID=(\\d+)', 1)
 		WHERE link_raw LIKE '%indexfungorum.org/Names/NamesRecord.asp?RecordID=%'
 	""")
+	# Track fungal name links independently of plant coverage
 	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE fungorum_id IS NOT NULL;").fetchall()[0][0] } Fungorum IDs to CoL""")
 	# POWO/IPNI ID from LSID URN, ~121k matched. Uses POWO IDs not IPNI as some end in -4
 	db.execute(f"""
@@ -196,6 +212,7 @@ def external_col_ids(db: duckdb.DuckDBPyConnection, source: dict):
 		UPDATE col SET powo_id = REGEXP_EXTRACT(link_raw, 'urn:lsid:ipni\\.org:names:(\\d+-\\d+)', 1)
 		WHERE link_raw LIKE '%urn:lsid:ipni.org:names:%'
 	""")
+	# Report POWO coverage without treating every LSID as an IPNI record
 	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE powo_id IS NOT NULL;").fetchall()[0][0] } POWO IDs to CoL""")
 	# WFO ID from worldfloraonline.org URL, ~1.2k matched (very sparse)
 	db.execute(f"""
@@ -203,6 +220,7 @@ def external_col_ids(db: duckdb.DuckDBPyConnection, source: dict):
 		UPDATE col SET wfo_id = REGEXP_EXTRACT(link_raw, '(?:https?://)?list\\.worldfloraonline\\.org/(wfo-\\d+)(?:-\\d{4}-\\d{2})?', 1)
 		WHERE link_raw LIKE '%worldfloraonline.org/wfo-%'
 	""")
+	# Count WFO links after removing release suffixes
 	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE wfo_id IS NOT NULL;").fetchall()[0][0] } WFO IDs to CoL""")
 	# Tropicos ID from tropicos.org URL, ~25k matched
 	db.execute(f"""
@@ -210,6 +228,7 @@ def external_col_ids(db: duckdb.DuckDBPyConnection, source: dict):
 		UPDATE col SET tropicos_id = REGEXP_EXTRACT(link_raw, 'https://www\\.tropicos\\.org/name/(\\d+)', 1)
 		WHERE link_raw LIKE '%tropicos.org/name/%'
 	""")
+	# Report Tropicos coverage before discarding the source links
 	mesologger.info(f"""Added { db.execute(f"SELECT COUNT(*) FROM {source['name']} WHERE tropicos_id IS NOT NULL;").fetchall()[0][0] } Tropicos IDs to CoL""")
 	# All IDs extracted, drop the raw URL column to save parquet space
 	db.execute(f"""ALTER TABLE col DROP COLUMN link_raw;""")
@@ -311,27 +330,28 @@ def apply_col_habitats(db: duckdb.DuckDBPyConnection, target: str = 'col'):
 		UPDATE {target} SET regions = h.locations FROM region_habitats h WHERE {target}.id_raw = h.id;
 	""")
 
-# Strip diacritics, punctuation, collapse whitespace for fuzzy WGSRPD name matching
-def normalize_area_name(value: str) -> str:
-	value = unicodedata.normalize('NFKD', value.strip().lower())
-	value = ''.join(char for char in value if not unicodedata.combining(char))
-	value = value.replace('&', ' and ')
-	value = re.sub(r"[\.''`]+", '', value)
-	return ' '.join(re.sub(r'[^a-z0-9]+', ' ', value).split())
-
 # Build normalized reverse lookup from WGSRPD names to codes
 # Prefers level-3 (country) matches over broader regions when names collide
 def build_wgsrpd_name_lookup() -> dict:
+	# A place name can identify areas at more than one geographic level
 	name_to_candidates = {}
+	# Consider all levels before choosing a preferred code
 	for key, data in WGSRPDLOOKUP.items():
+		# Entries without a label cannot resolve a text-only distribution
 		if not isinstance(data, dict) or not data.get('name'): continue
+		# Match the spelling rules used for free-text area candidates
 		normalized = normalize_area_name(str(data['name']))
+		# Retain the geographic level so repeated names can be ranked later
 		name_to_candidates.setdefault(normalized, []).append((int(data.get('level', 0)), str(key).lower()))
 	# Prefer canonical country/region levels when names collide across levels
 	level_priority = {3: 0, 2: 1, 4: 2, 1: 3}
+	# The SQL join needs one code per normalized name
 	lookup = {}
+	# Resolve collisions within each spelling, not across unrelated areas
 	for normalized, candidates in name_to_candidates.items():
+		# Prefer the shorter code when two areas have equal level priority
 		candidates.sort(key=lambda item: (level_priority.get(item[0], 9), len(item[1])))
+		# Keep the preferred match so the join cannot duplicate distribution rows
 		lookup[normalized] = candidates[0][1]
 	# Practical aliases from CoL free-text exports
 	for alias, code in {
@@ -342,5 +362,53 @@ def build_wgsrpd_name_lookup() -> dict:
 		'dr congo': 'zai', 'democratic republic of congo': 'zai',
 		'north yemen': 'yem-ny', 'south yemen': 'yem-sy'
 	}.items():
+		# Apply the same spelling rules to aliases as to official place names
 		lookup[normalize_area_name(alias)] = code
+	# Use the completed lookup for both Base and XR distributions
 	return lookup
+
+# Strip diacritics, punctuation, collapse whitespace for fuzzy WGSRPD name matching
+def normalize_area_name(value: str) -> str:
+	# Separate accents from their base letters before restricting the alphabet
+	value = unicodedata.normalize('NFKD', value.strip().lower())
+	# Match accented and unaccented spellings without losing letters
+	value = ''.join(char for char in value if not unicodedata.combining(char))
+	# Treat an ampersand and the word 'and' as equivalent
+	value = value.replace('&', ' and ')
+	# Keep abbreviations and apostrophized names together
+	value = re.sub(r"[\.''`]+", '', value)
+	# Treat remaining punctuation as word boundaries and collapse repeated spaces
+	return ' '.join(re.sub(r'[^a-z0-9]+', ' ', value).split())
+
+# Identify the exact Base release behind the rolling archive URL
+async def col_download_metadata(session, path):
+	# Read the key while the downloaded archive is available locally
+	with zipfile.ZipFile(path) as archive: key = coldp_dataset_key(archive)
+	# The archive timestamp can differ from the release date
+	async with session.get(f'https://api.checklistbank.org/dataset/{key}') as response:
+		# Do not use an error response as a release citation
+		response.raise_for_status()
+		# Take the author list and DOI from the same numbered release
+		dataset = await response.json()
+	# Keep the official citation and its release key together
+	return {'clb_dataset_key': key, 'citation': coldp_citation(dataset)}
+
+# Read the top-level ChecklistBank key without parsing the full ColDP metadata file
+def coldp_dataset_key(archive):
+	# The XR metadata file also contains keys for contributing datasets
+	with archive.open('metadata.yaml') as metadata: key = re.search(rb'(?m)^key: ([0-9]+)\r?$', metadata.read(4096))
+	# A rolling download URL cannot identify the release on its own
+	if not key: raise ValueError('Missing ChecklistBank dataset key in ColDP archive')
+	# Match the text key used in download URLs and source state
+	return key[1].decode()
+
+# Format the official Base or XR citation with Meso attribution links
+def coldp_citation(dataset):
+	# Preserve the official authors and version but render only our own HTML in credits
+	citation = html.escape(html.unescape(re.sub(r'<[^>]+>', '', dataset['citation'])))
+	# Link the DOI assigned to this release rather than the rolling checklist
+	doi = html.escape(f"https://doi.org/{dataset['doi']}")
+	# Link the DOI already present in the citation instead of appending it twice
+	citation = citation.replace(doi, f'<a href="{doi}" class="medium">{doi}</a>')
+	# Use the same publisher link for both Base and XR credits
+	return f'<a href="https://www.catalogueoflife.org/" class="medium">Catalogue of Life</a>, {citation}'

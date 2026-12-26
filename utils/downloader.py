@@ -117,8 +117,12 @@ async def download_file(session: aiohttp.ClientSession, source: dict) -> int | N
 					mesologger.info(f"Writing { target_file }")
 					# Persist payload to local source file
 					await file.write(data)
+					# Read archive metadata before S3 download-only runs remove the local copy
+					metadata = await source['download_metadata'](session, target_path) if source.get('download_metadata') else None
 					# Upload completed local file to S3 when S3 backend is active
 					if storage.is_s3(): storage.upload(target_path, f"source/{target_file}")
+					# Publish the metadata only after the archive reaches its destination
+					if metadata: source.update(metadata)
 					# Remove local file after successful S3 upload in download-only mode
 					if storage.is_s3() and settings.DOWNLOAD_ONLY and os.path.isfile(target_path): os.remove(target_path)
 					# Remove older local files after successful write

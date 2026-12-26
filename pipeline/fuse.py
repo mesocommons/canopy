@@ -43,7 +43,7 @@ additional_ids = [
 # IDs we create as UINTEGER instead of VARCHAR
 int_ids = [
 	# Core
-	'fungorum_id', 'wcvp_id', 'tropicos_id', 'mycobank_id', 'inaturalist_id', 'gbif_id',
+	'fungorum_id', 'wcvp_id', 'tropicos_id', 'mycobank_id', 'inaturalist_id',
 	# Additional
 	'ncbi_id', 'eol_id',  'itis_id', 'iucn_id', 'bold_id', 'plantfinder_id', 'fna_id', 'foc_id','otol_id',
 	'rhs_id', 'apni_id'
@@ -376,13 +376,15 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 	db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS wikidata_id VARCHAR;""")
 	# Add ncbi for protein lookups etc
 	id_authorities = core_authorities + ['ncbi']
+	# Wikidata has no WCVP ID and P846 identifies the frozen Backbone, not GBIF's XR usages
+	wikidata_authorities = [a for a in id_authorities if a not in ('wikidata','wcvp','gbif')]
 	# Do this in batches to avoid ORs
 	for source in id_authorities: 
 		id = f"{source}_id"
 		# Make sure we have all other needed columns
 		db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS {id} {'UINTEGER' if id in int_ids else 'VARCHAR'};""")
-		# Wikidata doesn't have wcvp, and don't self reference
-		if source in ['wcvp','wikidata']: continue
+		# Only match IDs from the same identifier system in both directions
+		if source not in wikidata_authorities: continue
 		# Add Wikidata ID with deterministic tie-breaking when one authority ID maps to multiple Wikidata rows
 		db.execute(f"""
 			WITH wikidata_matches AS (
@@ -430,7 +432,7 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 	mesologger.info(f"Added {int(db.execute("SELECT COUNT(wikidata_id) FROM meso").fetchone()[0]-initial_count):,} more Wikidata IDs via name match")
 	# See if we have any IDs that we didn't correlate when building the initial backbone - keep seperate from loop above as coalesce() would otherwise slow both down
 	db.execute(f"""
-		UPDATE meso m SET {','.join([f'{authority}_id = COALESCE(m.{authority}_id, w.{authority}_id{("::UINTEGER" if str(authority + "_id") in int_ids else "")})' for authority in id_authorities if authority not in ('wikidata', 'wcvp')])}
+		UPDATE meso m SET {','.join([f'{authority}_id = COALESCE(m.{authority}_id, w.{authority}_id{("::UINTEGER" if str(authority + "_id") in int_ids else "")})' for authority in wikidata_authorities])}
 		FROM wikidata w WHERE m.wikidata_id = w.id_raw;			
 	""")
 	mesologger.info(f"Supplemented existing sources with IDs from Wikidata")
@@ -1386,7 +1388,7 @@ def package_release(results: dict, db: duckdb.DuckDBPyConnection):
 		# Pull matching source entry from state manifest when available
 		state_source = state_manifest.get('sources', {}).get(source_name, {})
 		# Overlay stable source metadata from state when present
-		for key in ['url', 'citation', 'latest_download', 'timestamp_download', 'timestamp_remote', 'timestamp_local', 'latest_processed', 'timestamp_processed']:
+		for key in ['url', 'citation', 'clb_dataset_key', 'latest_download', 'timestamp_download', 'timestamp_remote', 'timestamp_local', 'latest_processed', 'timestamp_processed']:
 			# Keep state value only when it is explicitly available
 			if state_source.get(key) is not None: merged[key] = state_source.get(key)
 		# Store merged source payload under canonical source name

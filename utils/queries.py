@@ -15,6 +15,14 @@ from ..utils.state import update_source_state
 # Filters most of the series, pages, year etc out of publications:
 publication_filter = "'^(.*?)(?:\\s+\\d+(?:\\s*\\([^)]*\\))?(?:\\s*:|$))'"
 
+# Treat Unicode separators such as non-breaking spaces in IUCN authorships as word boundaries
+name_whitespace = r'[\s\p{Z}]+'
+# Remove standalone ß rank markers before folding embedded ß to ss in names such as Bäßler.
+# Expand ligatures and map letters that strip_accents alone leaves unchanged.
+latin_letters = r"""replace(replace(replace(
+	translate(strip_accents(regexp_replace(lower({}), '(^|[\s\p{{Z}}])ß+([\s\p{{Z}}]|$)', ' ', 'g')), 'øłđ', 'old'),
+	'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss')"""
+
 # Try to identify hybrids and clean up name_clean if necessary
 # Hybrid handling follows ICN nothotaxon conventions:
 # https://www.iapt-taxon.org/nomen/pages/main/art_h8.html
@@ -49,29 +57,37 @@ def find_hybrids(db: duckdb.DuckDBPyConnection, source: dict):
 	db.execute(f"UPDATE {source['name']} SET name_clean = replace(replace(name_clean,'× ',''),'×','')")	  
 	mesologger.info(F"Removed hybrid sign from names")
 
-# Lot of datasets have the author in the scientificName and separate, thus we remove it from name_clean
+# Remove the complete authorship without changing the original author text
 def strip_author_from_name(db: duckdb.DuckDBPyConnection, source: dict):
-	rows = db.execute(f"""
-		UPDATE {source['name']} SET name_clean = REGEXP_REPLACE(
-		TRIM(REGEXP_REPLACE(lower(name_clean), REGEXP_ESCAPE(TRIM(lower(author_raw))), '','g')), '\\s+', ' ')
-		WHERE LOWER(name_clean) LIKE '%' || LOWER(TRIM(author_raw)) || '%'
-		RETURNING 1
-	""").fetchdf()
-	if len(rows) > 0: mesologger.info(f"Removed {len(rows):,} authors from name_clean in {source['name']}")
+	# Pad the name so an author at either end has the same boundaries as an internal match
+	name = f"' ' || regexp_replace({latin_letters.format('name_clean')}, '{name_whitespace}', ' ', 'g') || ' '"
+	# Fold both spellings so Bässler matches Bäßler without changing author_raw
+	author = f"' ' || trim(regexp_replace({latin_letters.format('author_raw')}, '{name_whitespace}', ' ', 'g')) || ' '"
+	# Match punctuation literally and protect epithets such as lemoinei from the author Lemoine
+	count = db.execute(f"""
+		UPDATE {source['name']} SET name_clean = trim(replace({name}, {author}, ' '))
+		WHERE contains({name}, {author})
+	""").fetchall()[0][0]
+	# Report affected rows without returning a result row for every match
+	if count: mesologger.info(f"Removed {count:,} authors from name_clean in {source['name']}")
 
-# Remove rank terms from name_clean to avoid duplication with rank field
+# Remove the rank without matching parts of a genus or epithet
 def strip_rank_from_name(db: duckdb.DuckDBPyConnection, source: dict):
-	rows = db.execute(f"""
-		UPDATE {source['name']} SET name_clean = REGEXP_REPLACE(
-		TRIM(REGEXP_REPLACE(lower(name_clean), REGEXP_ESCAPE(TRIM(lower(rank_raw))), '','g')), '\\s+', ' ')
-		WHERE LOWER(name_clean) LIKE '%' || LOWER(TRIM(rank_raw)) || '%'
-		RETURNING 1
-		""").fetchdf()
-	if len(rows) > 0: mesologger.info(f"Removed {len(rows):,} rank terms from name_clean in {source['name']}")
+	# Pad both ends so string boundaries and internal whitespace match the same way
+	name = f"' ' || regexp_replace(lower(name_clean), '{name_whitespace}', ' ', 'g') || ' '"
+	# Ignore surrounding whitespace in the source rank before requiring a whole-word match
+	rank = f"' ' || trim(regexp_replace(lower(rank_raw), '{name_whitespace}', ' ', 'g')) || ' '"
+	# Match rank abbreviations such as var. literally
+	count = db.execute(f"""
+		UPDATE {source['name']} SET name_clean = trim(replace({name}, {rank}, ' '))
+		WHERE contains({name}, {rank})
+	""").fetchall()[0][0]
+	# Omit the summary for sources that already separate ranks from names
+	if count: mesologger.info(f"Removed {count:,} ranks from name_clean in {source['name']}")
 
-# Generic cleanup of misspellings etc in names
+# Normalize scientific names for cross-source matching after recording hybrid markers
 def name_cleanup(db: duckdb.DuckDBPyConnection, source: dict):
-	# Other erroneous rank leftovers etc
+	# Remove embedded rank abbreviations that differ from the source rank field
 	rows = db.execute(f"""
 		UPDATE {source['name']}
 			SET name_clean = regexp_replace(name_clean, ' (notho)?(ser|sect|subsect|subgen|sub|bb|ab|mut|var|subvar|convar|race|subsp|subspec|ssp|forma|form|subf|f|fo|fma|unr|lus|lusus|prol|proles|sp nov|sp\\. nov|f\\.sp\\.|\\[unranked\\])(\\.?)(\\s|$)', ' ', 'g')
@@ -83,11 +99,15 @@ def name_cleanup(db: duckdb.DuckDBPyConnection, source: dict):
 	quote_char_pattern = """["ʽ‛‟′″‴’‘]"""
 	rows = db.execute(f"""UPDATE {source['name']} SET name_clean = regexp_replace(name_clean, '{quote_char_pattern}', '''', 'g') WHERE regexp_matches(name_clean, '{quote_char_pattern}') RETURNING 1;""").fetchdf()
 	if len(rows) > 0: mesologger.info(f"Replaced {len(rows):,} quote characters with single quotes in {source['name']}")
-	# Check for and remove stray characters in name_clean (keeping spaces, quotes, simple dashes)
+	# Identify characters outside the matching alphabet after quote normalization
 	stray_regex_pattern = """[^a-z -'']"""
+	# Count names that need transliteration before modifying them
 	stray_chars = db.execute(f"""SELECT COUNT(*) FROM {source['name']} WHERE regexp_matches(name_clean, '{stray_regex_pattern}');""").fetchone()[0]
+	# Skip the extra update when the source already uses the matching alphabet
 	if stray_chars > 0:
-		db.execute(f"""UPDATE {source['name']} SET name_clean = regexp_replace(name_clean, '{stray_regex_pattern}', '', 'g') WHERE regexp_matches(name_clean, '{stray_regex_pattern}');""")
+		# Expand ligatures and retain base letters before removing unsupported characters
+		db.execute(f"""UPDATE {source['name']} SET name_clean = regexp_replace({latin_letters.format('name_clean')}, '{stray_regex_pattern}', '', 'g') WHERE regexp_matches(name_clean, '{stray_regex_pattern}');""")
+		# Report affected names rather than individual characters
 		mesologger.info(f"Cleaned characters that are not standard lowercase latin from {stray_chars:,} rows in {source['name']}")
 	# Check and clean multiple spaces, leading/trailing spaces
 	rows = db.execute(f"""
