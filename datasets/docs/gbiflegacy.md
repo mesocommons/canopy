@@ -1,6 +1,10 @@
-# GBIF Backbone Dataset Contract
+# Frozen GBIF Backbone (`gbiflegacy`)
 
-## 1) Role in the importer
+`--process -d gbiflegacy` reads the frozen 2023 Backbone and preserves numeric `id_raw` values. Fuse does not use this source as an authority. The active `gbif` source uses [COL XR](gbif.md) with text identifiers.
+
+## Historical contract before the XR migration
+
+### 1) Former role in the importer
 **GBIF backbone** is a broad cross-kingdom source used primarily for:
 - supplemental backbone coverage
 - distribution enrichment (`native_to`, `regions`)

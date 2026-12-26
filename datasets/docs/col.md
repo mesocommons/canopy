@@ -17,7 +17,7 @@ CoL is currently **not used** as a publication or extinction authority in fused 
 From `NameUsage.tsv`, `Distribution.tsv`, `VernacularName.tsv`, and `reference.jsonl` (`reference.json` on older releases):
 - accepted and provisionally accepted Base usages only, including the Plantae/Fungi roots; newer exports also populate kingdom on synonyms, so kingdom alone is insufficient
 - higher-rank context columns
-- external IDs parsed from `col:link`
+- sorted, distinct ID lists from `col:alternativeID`, `col:nameAlternativeID` and `col:link`, shared with XR. Scalar IDs require one distinct value, except that an explicit WFO link takes precedence over alternative IDs.
 - distribution arrays from tdwg/iso/text gazetteers
 - vernacular arrays (`lang:name`)
 - publication snippets and BHL title IDs
@@ -67,7 +67,7 @@ Taxonomic decisions are federated: source checklist experts provide sector-level
   - tab delimiter
   - quote disabled (`quotechar='\0'`)
   - `col:areaID` forced to `VARCHAR`
-- Text-gazetteer areas are reverse-mapped through `WGSRPDLOOKUP` with normalization and alias fallback.
+- Base and XR resolve each semicolon-separated area through `WGSRPDLOOKUP`. Keep matching subdivisions before falling back to the enclosing area. Only explicit native flags populate `native_to`.
 - Current CoL plant/fungi set is effectively accepted/provisionally accepted only.
 
 ---

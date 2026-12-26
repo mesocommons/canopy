@@ -141,8 +141,10 @@ def process_wikidata(source: Dict):
 				jclaims.P7715[1].mainsnak.datavalue->>'$.value' AS wfo_id,
 				-- P685 NCBI 18%
 				jclaims.P685[1].mainsnak.datavalue->>'$.value' AS ncbi_id,
-				-- P846 GBIF 90%, normalize URL-shaped IDs occasionally ending up in Wikidata
-				TRY_CAST(NULLIF(regexp_extract(jclaims.P846[1].mainsnak.datavalue->>'$.value', '\\d+$'), '') AS UINTEGER) AS gbif_id,
+				-- P14607 GBIF XR usage IDs are text, even when they contain only digits
+				jclaims.P14607[1].mainsnak.datavalue->>'$.value' AS gbif_id,
+				-- P846 legacy Backbone keys can be bare numbers or GBIF species URLs
+				TRY_CAST(NULLIF(regexp_extract(jclaims.P846[1].mainsnak.datavalue->>'$.value', '\\d+$'), '') AS UINTEGER) AS gbiflegacy_id,
 				-- P830 EoL 18%
 				jclaims.P830[1].mainsnak.datavalue->>'$.value' AS eol_id,
 				-- P5037 POWO 63%, strip LSID prefix
@@ -229,9 +231,12 @@ def process_wikidata(source: Dict):
 		name_cleanup(db, source)
 		# Get vernacular names
 		wikidata_vernacular(db, source)
-		# Debug: spot-check psychoactive taxa and top taxa by Wikipedia presence
-		db.sql("SELECT * FROM wikidata WHERE psychoactive = true LIMIT 200").show(max_rows=200)
-		db.sql(f"SELECT id_raw, name_raw, ipni_id, fungorum_id, page_count, vernacular FROM wikidata ORDER BY page_count DESC LIMIT 200;").show(max_rows=200)
+		# Run the diagnostic queries only when verbose output is requested
+		if settings.VERBOSE:
+			# Spot-check psychoactive taxa
+			db.sql("SELECT * FROM wikidata WHERE psychoactive = true LIMIT 200").show(max_rows=200)
+			# Inspect vernacular names for taxa with the most Wikipedia pages
+			db.sql(f"SELECT id_raw, name_raw, ipni_id, fungorum_id, page_count, vernacular FROM wikidata ORDER BY page_count DESC LIMIT 200;").show(max_rows=200)
 		# Final validation
 		validate(db,source)
 		# Write to disc

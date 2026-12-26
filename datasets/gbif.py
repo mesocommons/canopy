@@ -12,7 +12,7 @@ from ..utils.log import mesologger
 from ..utils.s3 import storage
 from ..utils.state import get_source_state
 from ..utils.queries import build_rank_and_status, coldp_vernacular, find_hybrids, name_cleanup, validate, write_to_disc
-from .col import add_coldp_distributions, coldp_references, coldp_citation, coldp_dataset_key
+from .col import add_coldp_identifiers, add_coldp_distributions, coldp_references, coldp_citation, coldp_dataset_key
 
 # Select the rolling GBIF checklist, not the release advertised by the registry
 CHECKLIST_KEY = '7ddf754f-d193-4cc9-b351-99906754a03b'
@@ -135,7 +135,7 @@ def process_gbif(source: dict):
 			DELETE FROM gbif WHERE kingdom IS NULL OR kingdom NOT IN ('plantae','fungi');
 		""")
 		# Retain structured cross-references before cleaning scientific names
-		add_identifiers(db)
+		add_coldp_identifiers(db, 'gbif')
 		# Read the same reference fields as curated Base
 		refs = coldp_references(archive, db)
 		# Prefer the issue year, then the combination year, then a year at the end of the title
@@ -176,33 +176,6 @@ def process_gbif(source: dict):
 		validate(db, source)
 		# Publish only the validated, complete source graph
 		write_to_disc(db, source)
-
-# Keep multiple distinct IDs per usage instead of arbitrarily picking one authority link
-def add_identifiers(db):
-	# Keep name-level and concept-level evidence separate when the namespace differs
-	patterns = {
-		# Remove the optional release suffix without changing the WFO identifier
-		'wfo': ('taxon_ids', r'(?:^|,)wfo:(wfo-[0-9]+)(?:-[0-9]{4}-[0-9]{2})?(?:$|\b)'),
-		# Match each identifier at a token boundary to avoid partial numeric matches
-		'inaturalist': ('taxon_ids', r'(?:^|,)inat:([0-9]+)\b'),
-		'wikidata': ('taxon_ids', r'(?:^|,)wikidata:(Q[0-9]+)\b'),
-		'itis': ('taxon_ids', r'(?:^|,)tsn:([0-9]+)\b'),
-		'ncbi': ('taxon_ids', r'(?:^|,)ncbi:txid([0-9]+)\b'),
-		# GRIN also uses prefixed tokens such as gen: values, not just numbers
-		'grin': ('taxon_ids', r'(?:^|,)grin:([^,]+)'),
-		'iucn': ('taxon_ids', r'(?:^|,)iucn:([0-9]+)\b'),
-		# IPNI and Tropicos refer to published names rather than taxon concepts
-		'ipni': ('name_ids', r'(?:^|,)ipni:([0-9]+-[0-9]+)\b'),
-		'tropicos': ('name_ids', r'(?:^|,)tropicos:([0-9]+)\b'),
-		# Extract the record key from the Index Fungorum URL
-		'fungorum': ('link_raw', r'indexfungorum\.org/Names/NamesRecord\.asp\?RecordID=([0-9]+)'),
-		# Keep the complete hyphenated identifier from the POWO name link
-		'powo': ('link_raw', r'urn:lsid:ipni\.org:names:([0-9]+-[0-9]+)'),
-	}
-	# Keep the source list order from affecting repeated builds
-	fields = [f"NULLIF(list_sort(list_distinct(regexp_extract_all({field}, '{pattern}', 1))), []) AS {authority}_ids" for authority, (field, pattern) in patterns.items()]
-	# Project only scoped usages and discard the raw concatenated strings
-	db.execute(f"CREATE OR REPLACE TABLE gbif AS SELECT * EXCLUDE(taxon_ids, name_ids, link_raw), {', '.join(fields)} FROM gbif")
 
 # Map positive usage evidence only; absence is not a negative assertion
 def add_traits(archive, db):
