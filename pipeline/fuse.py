@@ -175,12 +175,14 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 			NULL AS ipni_id,
 			id_raw AS fungorum_id,
 			name_clean,
-			COALESCE(kingdom, 'fungi') AS kingdom,	
+			-- Keep the kingdom resolved by the Index Fungorum processor
+			kingdom,
 		FROM fungorum
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'ipni'").fetchone()[0]:,} plant names from IPNI""")
-	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'fungorum'").fetchone()[0]:,} fungi names from Fungorum""")
+	# Count both fungal and plant names from the registry
+	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'fungorum'").fetchone()[0]:,} names from Index Fungorum""")
 
 	# Add WCVP plants that are not (yet) in IPNI
 	db.execute(f"""
@@ -986,13 +988,11 @@ def add_higher_ranks(results: dict, db: duckdb.DuckDBPyConnection):
 def decide_acceptance(results: dict, db: duckdb.DuckDBPyConnection):
 	mesologger.info(f"############### Deciding acceptance ###############")
 	# TODO: Find more authorities or way to get Tropicos data
-	# DONE: See how we can handle fungi given that neither Mycobank nor Fungorum provide reliable taxon acceptance data (use CoL for now)
+	# Use the same authorities for acceptance and synonym evidence within each kingdom
 	authorities = {
 		'plantae': 	['wcvp','powo','wfo','col','inaturalist','gbif'],
-		# CoL is basically the Species Fungorum column missing in the Fungorum dataset.
-		# MycoBank is intentionally NOT here: its status_clean='accepted' is permissive (maps Deleted→accepted)
-		# and would inflate fungi acceptance by ~280k taxa. Use it as a soft-cascade hint below instead.
-		'fungi': 	['col','inaturalist','gbif']
+		# Both fungal registries restrict their votes to supported taxonomic relationships
+		'fungi': 	['col','inaturalist','gbif','fungorum','mycobank']
 	}
 	# Add pool and acceptance columns once before looping kingdoms
 	# Must be outside loop: DuckDB 1.5.1 resets existing values when ADD COLUMN IF NOT EXISTS has a DEFAULT clause
@@ -1017,10 +1017,12 @@ def decide_acceptance(results: dict, db: duckdb.DuckDBPyConnection):
 		db.execute(f"""UPDATE meso SET synonym = (list_any_value(considered_synonym) IS NOT NULL) WHERE kingdom = '{kingdom}';""")
 		# Also add wikidata acceptance for entries that have more than 6 wikipedia pages and aren't synonyms
 		db.execute(f"""UPDATE meso SET accepted_by = list_append(accepted_by,'wikidata') WHERE kingdom = '{kingdom}' AND NOT synonym AND wikidata_pagecount > 6 AND meso.rank_consensus >= 'SPECIES'::taxon_rank_enum;""")	
-		# Accept any rank where at least one authority directly voted accepted
-		# Higher ranks (genus, family, order, ...) carry direct acceptance votes from CoL, GBIF, etc
-		# and no longer rely on a separate cascade walk to flip the accepted flag
-		db.execute(f"""UPDATE meso SET accepted = TRUE WHERE list_any_value(accepted_by) IS NOT NULL AND kingdom = '{kingdom}';""")
+		# Require a second acceptance vote only when an authority considers the name a synonym
+		db.execute(f"""
+			UPDATE meso SET accepted = TRUE
+			WHERE kingdom = '{kingdom}'
+			AND (len(accepted_by) >= 2 OR (len(accepted_by) = 1 AND NOT synonym));
+		""")
 		# db.sql(f"SELECT id_meso, name_consensus, accepted, synonym, accepted_by, considered_synonym FROM meso WHERE kingdom = '{kingdom}' AND rank_consensus < 'SPECIES'::taxon_rank_enum AND list_any_value(accepted_by) IS NOT NULL;").show(max_rows=200)	
 		# Log
 		mesologger.info(f"""Accepted {db.sql(f"SELECT COUNT(*) FROM meso WHERE kingdom = '{kingdom}' AND accepted").fetchall()[0][0]:,} {kingdom} taxons""")
