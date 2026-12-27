@@ -197,7 +197,8 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 			w.powo_id
 		FROM wcvp w
 		WHERE (w.ipni_id IS NULL OR NOT EXISTS (SELECT 1 FROM meso m WHERE m.ipni_id IS NOT NULL AND m.ipni_id = w.ipni_id))
-		AND NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = w.name_clean)
+		-- A name in the other kingdom must not block a new backbone entry
+		AND NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = w.name_clean AND m.kingdom = 'plantae')
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'wcvp'").fetchone()[0]:,} plant names from WCVP""")
@@ -223,7 +224,7 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 		WHERE 
 			NOT EXISTS (SELECT 1 FROM meso m WHERE m.powo_id IS NOT NULL AND m.powo_id = p.id_raw) AND 
 			NOT EXISTS (SELECT 1 FROM meso m WHERE m.wcvp_id IS NOT NULL AND m.wcvp_id = p.wcvp_id) AND 
-			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = p.name_clean)
+			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = p.name_clean AND m.kingdom = COALESCE(p.kingdom, 'plantae'))
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'powo'").fetchone()[0]:,} plant names from POWO""")
@@ -249,7 +250,7 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 		FROM wfo w
 		WHERE 
 			NOT EXISTS (SELECT 1 FROM meso m WHERE m.ipni_id IS NOT NULL AND m.ipni_id = w.ipni_id) AND 
-			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = w.name_clean)
+			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = w.name_clean AND m.kingdom = 'plantae')
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'wfo'").fetchone()[0]:,} plant names from WFO""")	
@@ -293,7 +294,7 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 		FROM mycobank mb
 		WHERE 
 			NOT EXISTS (SELECT 1 FROM meso m WHERE m.fungorum_id IS NOT NULL AND m.fungorum_id = mb.fungorum_id) AND 
-			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = mb.name_clean)
+			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = mb.name_clean AND m.kingdom = 'fungi')
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'mycobank'").fetchone()[0]:,} fungi names from MycoBank""")	
@@ -325,7 +326,7 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 			NOT EXISTS (SELECT 1 FROM meso m WHERE m.powo_id IS NOT NULL AND m.powo_id = c.powo_id) AND
 			NOT EXISTS (SELECT 1 FROM meso m WHERE m.wfo_id IS NOT NULL AND m.wfo_id = c.wfo_id) AND
 			NOT EXISTS (SELECT 1 FROM meso m WHERE m.tropicos_id IS NOT NULL AND m.tropicos_id = c.tropicos_id) AND
-			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = c.name_clean)
+			NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = c.name_clean AND m.kingdom = c.kingdom)
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'col'").fetchone()[0]:,} plant & Fungi names from CoL""")	
@@ -351,7 +352,10 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 			CAST(id_raw AS UINTEGER) AS tropicos_id,
 			name_clean,
 			COALESCE(kingdom,'plantae') AS kingdom,
-		FROM tropicos WHERE name_clean NOT IN (SELECT name_clean FROM meso)
+		FROM tropicos t
+		-- Keep unnamed records out because NOT EXISTS cannot match a NULL name
+		WHERE t.name_clean IS NOT NULL
+		AND NOT EXISTS (SELECT 1 FROM meso m WHERE m.name_clean = t.name_clean AND m.kingdom = COALESCE(t.kingdom, 'plantae'))
 		{ 'LIMIT ' + str(settings.BACKBONE_LOOPS) if settings.BACKBONE_LOOPS > 0 else '' };
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'tropicos'").fetchall()[0][0]:,} plant names from Tropicos""")
