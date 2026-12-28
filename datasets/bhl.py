@@ -56,17 +56,20 @@ async def update_bhl(session):
 		# Ensure local processing path exists even when canonical copy lives in S3
 		source['local_path'] = storage.ensure_local(os.path.join(SRC_DIR, local), SRC_DIR)
 		mesologger.info(f"Latest local version of bhl is from {source['timestamp_download']}")
-	# Fetch the remote timestamp from S3 Last-Modified header if downloads are enabled
-	source['timestamp_remote'] = await get_timestamp_remote(source) if settings.CHECK_FOR_DOWNLOADS else 0
-	# Log remote timestamp comparison like other datasets do
-	if not source['timestamp_remote']:
-		mesologger.warning(f"Unable to get a valid remote timestamp for bhl")
-	elif source.get('timestamp_download') and source['timestamp_remote'] == source['timestamp_download']:
-		mesologger.info(f"Latest remote version {source['timestamp_remote']} of bhl matches local {source['timestamp_download']}")
-	elif source.get('timestamp_download') and source['timestamp_remote'] > source['timestamp_download']:
-		mesologger.info(f"New remote version {source['timestamp_remote']} of bhl available.")
-	else:
-		mesologger.info(f"Latest remote version of bhl is from {source['timestamp_remote']}")
+	# Only report a remote version when the run requests a download check
+	if settings.CHECK_FOR_DOWNLOADS:
+		# Read the S3 Last-Modified header before comparing versions
+		source['timestamp_remote'] = await get_timestamp_remote(source)
+		if not source['timestamp_remote']:
+			mesologger.warning(f"Unable to get a valid remote timestamp for bhl")
+		elif source.get('timestamp_download') and source['timestamp_remote'] == source['timestamp_download']:
+			mesologger.info(f"Latest remote version {source['timestamp_remote']} of bhl matches local {source['timestamp_download']}")
+		elif source.get('timestamp_download') and source['timestamp_remote'] > source['timestamp_download']:
+			mesologger.info(f"New remote version {source['timestamp_remote']} of bhl available.")
+		else:
+			mesologger.info(f"Latest remote version of bhl is from {source['timestamp_remote']}")
+	# Clear any previous remote version so local processing cannot trigger a download
+	else: source['timestamp_remote'] = 0
 	# Validate existing local zip isn't corrupt from a previous crashed run
 	if local and local.endswith('.zip'):
 		try:

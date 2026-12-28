@@ -87,20 +87,26 @@ def strip_rank_from_name(db: duckdb.DuckDBPyConnection, source: dict):
 
 # Normalize scientific names for cross-source matching after recording hybrid markers
 def name_cleanup(db: duckdb.DuckDBPyConnection, source: dict):
-	# Remove embedded rank abbreviations that differ from the source rank field
-	rows = db.execute(f"""
-		UPDATE {source['name']}
-			SET name_clean = regexp_replace(name_clean, ' (notho)?(ser|sect|subsect|subgen|sub|bb|ab|mut|var|subvar|convar|race|subsp|subspec|ssp|forma|form|subf|f|fo|fma|unr|lus|lusus|prol|proles|sp nov|sp\\. nov|f\\.sp\\.|\\[unranked\\])(\\.?)(\\s|$)', ' ', 'g')
-    		WHERE regexp_matches(name_clean, ' (notho)?(ser|sect|subsect|subgen|sub|bb|ab|mut|var|subvar|convar|race|subsp|subspec|ssp|forma|form|subf|f|fo|fma|unr|lus|lusus|prol|proles|sp nov|sp\\. nov|f\\.sp\\.|\\[unranked\\])(\\.?)(\\s|$)')
-		RETURNING 1;
-	""").fetchdf()
-	if len(rows) > 0: mesologger.info(f"Removed {len(rows):,} rank leftovers from {source['name']}")
+	# Remove unranked even when attached to an epithet
+	placeholder_pattern = r'unranked'
+	# Allow whitespace and round or square brackets around ranks without splitting hyphenated epithets
+	rank_pattern = r'[\s\[(](notho)?(ser|sect|subsect|subgen|infragen|infrasp|infrafam|sub|bb|ab|mut|var|subvar|convar|race|subsp|subspec|ssp|forma|form|subf|f\.?\s*sp\.|f|fo|fma|unr|lus|lusus|prol|proles|sp nov|sp\. nov)\.?([\s\])]|$)'
+	# Remove placeholders before matching adjacent rank abbreviations
+	for regex in [placeholder_pattern, rank_pattern]:
+		# Update only names that contain the current pattern
+		rows = db.execute(f"""
+			UPDATE {source['name']}
+				SET name_clean = regexp_replace(name_clean, '{regex}', ' ', 'g')
+				WHERE regexp_matches(name_clean, '{regex}')
+			RETURNING 1;
+		""").fetchdf()
+		if len(rows) > 0: mesologger.info(f"Removed {len(rows):,} rank leftovers from {source['name']}")
 	# Replace all quote characters quotes with single quotes (U+0027 : APOSTROPHE {single quote; APL quote})
 	quote_char_pattern = """["ʽ‛‟′″‴’‘]"""
 	rows = db.execute(f"""UPDATE {source['name']} SET name_clean = regexp_replace(name_clean, '{quote_char_pattern}', '''', 'g') WHERE regexp_matches(name_clean, '{quote_char_pattern}') RETURNING 1;""").fetchdf()
 	if len(rows) > 0: mesologger.info(f"Replaced {len(rows):,} quote characters with single quotes in {source['name']}")
 	# Identify characters outside the matching alphabet after quote normalization
-	stray_regex_pattern = """[^a-z -'']"""
+	stray_regex_pattern = """[^a-z '']"""
 	# Count names that need transliteration before modifying them
 	stray_chars = db.execute(f"""SELECT COUNT(*) FROM {source['name']} WHERE regexp_matches(name_clean, '{stray_regex_pattern}');""").fetchone()[0]
 	# Skip the extra update when the source already uses the matching alphabet
@@ -189,7 +195,7 @@ def build_rank_and_status(db: duckdb.DuckDBPyConnection, source: dict):
             -- Intentional grouping concepts
             WHEN l.rank_raw_lower IN ('complex', 'gruppe', 'group', 'agglom.', 'nid', 'species group', 'species subgroup','pathogroup') THEN 'complex'
             -- True unranked/unspecified ranks
-            WHEN l.rank_raw_lower IN ('unranked', '[unranked]','[infragen.unranked]', '[infrasp.unranked]', '[infragen.]', '[infragen]', '[infrafam.unranked]', 'positio', '-', 'no rank') THEN 'unranked'
+            WHEN l.rank_raw_lower IN ('unranked', '[unranked]','[infragen.unranked]', '[infrasp.unranked]', '[infragen.]', '[infragen]', '[infrafam.unranked]', 'positio', '-', 'no rank', '?') THEN 'unranked'
 			ELSE NULL
 		END FROM lowered l WHERE t.id_raw = l.id_raw;
 	""")
@@ -242,8 +248,8 @@ def validate(db: duckdb.DuckDBPyConnection, source: dict):
 	if len(rows) > 0:
 		mesologger.warning(f"{source['name']} still has {len(rows):,} non-trinomial rows (more than 3 words in name_clean):")
 		result.show(max_rows=200)
-	# Preserve the whole-name diagnostic now that DuckDB's ~ matches substrings
-	result = db.sql(f"SELECT {columns} FROM {source['name']} WHERE regexp_full_match(name_clean, '[^a-z -'']');")
+	# Detect characters outside the matching alphabet anywhere in the cleaned name
+	result = db.sql(f"SELECT {columns} FROM {source['name']} WHERE regexp_matches(name_clean, '[^a-z '']');")
 	rows = result.fetchdf()
 	if len(rows) > 0:
 		mesologger.info(f"{source['name']} has {len(rows):,} rows with non-alphabetic characters in name_clean:")

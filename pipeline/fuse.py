@@ -34,7 +34,7 @@ import polars as pl
 # Main kingdoms (used if we execute steps per kingdom instead of overall data)
 kingdoms = ['plantae','fungi']
 # Who we trust with names etc, ordinality is a tie breaker
-core_authorities = ['ipni','wcvp','powo','wfo','col','tropicos','fungorum','mycobank','wikidata','inaturalist','gbif']
+core_authorities = ['ipni','wcvp','powo','wfo','col','gbif','tropicos','fungorum','mycobank','wikidata','inaturalist','gbiflegacy']
 # Other IDs we add 
 additional_ids = [
 	'ncbi_id', 'eol_id', 'itis_id', 'iucn_id', 'usda_id', 'grin_id', 'bold_id', 'eppo_id', 'plantfinder_id', 
@@ -43,7 +43,7 @@ additional_ids = [
 # IDs we create as UINTEGER instead of VARCHAR
 int_ids = [
 	# Core
-	'fungorum_id', 'wcvp_id', 'tropicos_id', 'mycobank_id', 'inaturalist_id',
+	'fungorum_id', 'wcvp_id', 'tropicos_id', 'mycobank_id', 'inaturalist_id', 'gbiflegacy_id',
 	# Additional
 	'ncbi_id', 'eol_id',  'itis_id', 'iucn_id', 'bold_id', 'plantfinder_id', 'fna_id', 'foc_id','otol_id',
 	'rhs_id', 'apni_id'
@@ -112,6 +112,8 @@ def fuse(results):
 		consolidate_parents(results, db)
 		# Add any potential GBIF, NCBI etc name matches, fix dangling parents
 		polish(results, db)
+		# Keep the numeric Backbone ID internal and publish only the pinned GBIF XR ID
+		db.execute("ALTER TABLE meso DROP COLUMN gbiflegacy_id;")
 		# Final check
 		validate(results, db)
 		# Optionally inspect final reduced backbone statistics
@@ -127,7 +129,7 @@ def fuse(results):
 #
 # Everything we need for hashing and all entries, even if they're just synonyms and don't get their own page
 def load_map_sources(results: dict, db: duckdb.DuckDBPyConnection):
-	# CoL (plants and fungi) and Tropicos (name matching only) should come last
+	# Load each authority in consensus tie-break order
 	for source in core_authorities: load_parquet(results,db,source)
 	# Fetch taxon rank Enum from canopy config
 	from ..config.enums import TaxonRank
@@ -145,7 +147,7 @@ def basic_consensus(results: dict, db: duckdb.DuckDBPyConnection):
 	mesologger.info(f"############### Creating basic consensus ###############")
 	# Core votes
 	vote(results,db,'name_clean')
-	vote(results,db,'rank_clean',[a for a in core_authorities if a != 'gbif'])
+	vote(results,db,'rank_clean')
 	vote(results,db,'author_raw')
 	vote(results,db,'year')
 
@@ -376,16 +378,46 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 # IDs to make future lookups easier while we don't have a unique id yet
 def add_ids(results: dict, db: duckdb.DuckDBPyConnection):		
 	mesologger.info(f"############### Adding Dataset ID's ###############")
-	# db.execute(f"CREATE TEMP TABLE wikidata_ids AS SELECT id_raw, ipni_id, fungorum_id, powo_id, wfo_id, tropicos_id FROM wikidata")
 	if settings.VERBOSE: db.sql(f"SUMMARIZE wikidata").show(max_rows=60)
 	# Make sure we have the wikidata column
 	db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS wikidata_id VARCHAR;""")
 	# Add ncbi for protein lookups etc
 	id_authorities = core_authorities + ['ncbi']
-	# Wikidata has no WCVP ID and P846 identifies the frozen Backbone, not GBIF's XR usages
-	wikidata_authorities = [a for a in id_authorities if a not in ('wikidata','wcvp','gbif')]
+	# Wikidata has no WCVP ID and keeps XR (P14607) separate from the frozen Backbone (P846)
+	wikidata_authorities = [a for a in id_authorities if a not in ('wikidata','wcvp')]
+	# These plant registries do not supply a kingdom column
+	plant_only = ('ipni','wcvp','wfo')
+	# Resolve Wikidata kingdoms from the same external IDs that we can copy to meso
+	kingdom_links = []
+	for authority in wikidata_authorities:
+		# NCBI does not supply a kingdom in the processed data
+		if authority == 'ncbi': continue
+		# Plant registry IDs identify the kingdom even when the local record is missing
+		if authority in plant_only:
+			kingdom_links.append(f"SELECT id_raw, 'plantae' AS kingdom FROM wikidata WHERE {authority}_id IS NOT NULL")
+		# For all other sources use the kingdom of the linked record
+		else:
+			kingdom_links.append(f"SELECT w.id_raw, a.kingdom FROM wikidata w JOIN {authority} a ON w.{authority}_id = a.id_raw")
+	# Apply the same kingdom restriction to ID and name matches before copying any Wikidata evidence
+	db.execute(f"""
+		CREATE TEMP TABLE wikidata_lookup AS
+		WITH links AS ({' UNION ALL '.join(kingdom_links)}),
+		-- Keep conflicting links distinct from missing evidence
+		linked AS (
+			SELECT id_raw, min(kingdom) AS first_kingdom, max(kingdom) AS last_kingdom FROM links GROUP BY id_raw
+		),
+		-- A name alone can only identify a kingdom if no homonym exists in the backbone
+		names AS (
+			SELECT name_clean, min(kingdom) AS kingdom FROM meso GROUP BY name_clean HAVING min(kingdom) = max(kingdom)
+		)
+		SELECT w.id_raw, w.name_clean, w.page_count, {', '.join(f'w.{a}_id' for a in wikidata_authorities)},
+			COALESCE(l.first_kingdom, n.kingdom) AS kingdom
+		FROM wikidata w LEFT JOIN linked l USING (id_raw) LEFT JOIN names n USING (name_clean)
+		-- Never let a name match override conflicting source kingdoms
+		WHERE l.first_kingdom IS NOT DISTINCT FROM l.last_kingdom;
+	""")
 	# Do this in batches to avoid ORs
-	for source in id_authorities: 
+	for source in id_authorities:
 		id = f"{source}_id"
 		# Make sure we have all other needed columns
 		db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS {id} {'UINTEGER' if id in int_ids else 'VARCHAR'};""")
@@ -399,7 +431,7 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 				-- Match through the current authority ID because Wikidata links many external identifiers
 				FROM meso m
 				-- Keep this as an equality join so DuckDB can use a hash join instead of row-wise lookups
-				JOIN wikidata w ON w.{id} IS NOT NULL AND m.{id} = w.{id}
+				JOIN wikidata_lookup w ON m.{id} = w.{id} AND m.kingdom = w.kingdom
 				-- Only assign rows that have not already been matched by a higher-priority authority
 				WHERE m.wikidata_id IS NULL
 				-- Keep rows grouped by target row for DISTINCT ON
@@ -425,7 +457,7 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 			-- Restrict this fallback to exact cleaned names to avoid broad Wikidata cross-fills
 			FROM meso m
 			-- Match names directly after authority-ID matching has had first chance
-			JOIN wikidata w ON m.name_clean = w.name_clean
+			JOIN wikidata_lookup w ON m.name_clean = w.name_clean AND m.kingdom = w.kingdom
 			-- Avoid reusing a Wikidata row that was already assigned to another meso row
 			WHERE m.wikidata_id IS NULL AND NOT EXISTS (SELECT 1 FROM meso used WHERE used.wikidata_id = w.id_raw)
 			-- Prefer better-supported entries and then stable QID ordering among same-name candidates
@@ -439,7 +471,8 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 	# See if we have any IDs that we didn't correlate when building the initial backbone - keep seperate from loop above as coalesce() would otherwise slow both down
 	db.execute(f"""
 		UPDATE meso m SET {','.join([f'{authority}_id = COALESCE(m.{authority}_id, w.{authority}_id{("::UINTEGER" if str(authority + "_id") in int_ids else "")})' for authority in wikidata_authorities])}
-		FROM wikidata w WHERE m.wikidata_id = w.id_raw;			
+		FROM wikidata_lookup w WHERE m.wikidata_id = w.id_raw AND m.kingdom = w.kingdom;
+		DROP TABLE wikidata_lookup;
 	""")
 	mesologger.info(f"Supplemented existing sources with IDs from Wikidata")
 	# Also try backfilling based on name from each source dataset
@@ -447,6 +480,8 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 		# Don't do Wikidata again, and we can also be sure to have 100% of ipni and fungorum when we started the table
 		if authority in ['wikidata','ipni','fungorum','ncbi']: continue
 		before = db.execute(f"SELECT COUNT({authority}_id) FROM meso").fetchone()[0]
+		# Match the source kingdom before ranking same-name records
+		authority_kingdom = "'plantae'" if authority in plant_only else 'a.kingdom'
 		# Prefer accepted GBIF rows when exact-name matching has multiple source candidates
 		if authority == 'gbif': authority_order = "CASE WHEN a.status_clean = 'accepted' THEN 0 WHEN a.status_clean = 'synonym' THEN 1 ELSE 2 END, a.id_raw::VARCHAR"
 		# Otherwise use stable source ID ordering so DuckDB never chooses an arbitrary update row
@@ -458,9 +493,10 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 				-- Scan the authority table once and join by cleaned name
 				FROM {authority} a
 				JOIN (
-					-- For each name_clean, get exactly one meso row deterministically
-					SELECT DISTINCT ON (name_clean) rowid, name_clean FROM meso WHERE {authority}_id IS NULL ORDER BY name_clean, rowid
-				) m ON m.name_clean = a.name_clean
+					-- Keep a separate target for each kingdom that uses the name
+					SELECT DISTINCT ON (kingdom, name_clean) rowid, kingdom, name_clean FROM meso
+					WHERE {authority}_id IS NULL ORDER BY kingdom, name_clean, rowid
+				) m ON m.name_clean = a.name_clean AND m.kingdom = {authority_kingdom}
 				-- Do not assign an authority ID that is already linked to another meso row
 				WHERE NOT EXISTS (SELECT 1 FROM meso WHERE {authority}_id = a.id_raw)
 				-- Prefer accepted GBIF rows via authority_order and always finish with stable source ID ordering

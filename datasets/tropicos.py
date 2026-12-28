@@ -143,7 +143,8 @@ def process_tropicos(sources: dict):
 		db.execute("""
 			UPDATE tropicos
 			SET rank_raw = CASE 
-				WHEN name_clean LIKE '%[unranked]%' THEN 'unranked'
+				-- Recognize bare markers before falling back to species
+				WHEN name_clean LIKE '%[unranked]%' OR regexp_matches(name_clean, ' unranked\\s+\\S') THEN 'unranked'
 				-- extract abbreviated rank terms like "var.", "subsp.", "f."
 				WHEN array_length(regexp_extract_all(name_clean, '\\b([a-z]+)\\.')) > 0 
 				THEN (
