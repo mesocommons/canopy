@@ -445,8 +445,15 @@ def process_incremental_update(manifest,filename):
 			mesologger.info(f"Added {db.execute("SELECT COUNT(*) FROM existing_occurrences").fetchall()[0][0]-count:,} new occurrences")
 			# Check data
 			if settings.VERBOSE: db.sql("SELECT * FROM occurrences").show(max_rows=200)
-			# Write to disc using COPY as write_parquet() doesn't do geoparquet well
-			db.execute(f"""COPY existing_occurrences TO '{os.path.join(GEO_DIR, "occurrences.parquet")}';""")
+			# Keep the rolling baseline intact while Polars writes the replacement
+			tmp_path = existing_path + '.polars.tmp'
+			# Read GeoArrow points as the WKB bytes expected by the geo pipeline
+			pl.register_extension_type('geoarrow.wkb', as_storage=True)
+			# DuckDB COPY can stall on Windows when rewriting the full occurrence table
+			# Stream ordered Arrow batches through Polars and retain the GeoParquet metadata for the WKB column
+			db.table('existing_occurrences').pl(lazy=True).sink_parquet(tmp_path, compression='snappy', metadata={'geo': pl.read_parquet_metadata(existing_path)['geo']})
+			# Replace the baseline only after the writer closes the file
+			os.replace(tmp_path, existing_path)
 			# Upload refreshed rolling occurrence parquet to S3 when backend is active
 			if storage.is_s3(): storage.upload(os.path.join(GEO_DIR, 'occurrences.parquet'))
 			mesologger.info(f"Wrote updated occurrences.parquet to {GEO_DIR}")
