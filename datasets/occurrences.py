@@ -9,12 +9,17 @@
 #
 # Basics
 from ..utils.log import mesologger
-import os, io, aiohttp, json, asyncio
+import os, io, aiohttp, json
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
+from itertools import batched
 # Internal
 from .. import TMP_DIR, GEO_DIR, PROCESSED_DIR, settings
+from .gbif import CHECKLIST_KEY
 from ..utils.downloader import aria_download
 from ..utils.filehandlers import get_file
+from ..utils.gzipfilter import resources
 # Load shared storage proxy for local/S3 transparent file operations
 from ..utils.s3 import storage
 # File handling & DB
@@ -27,143 +32,125 @@ from aiohttp import BasicAuth
 user_agent = 'Meso Plant Database/1.0 (bruno@meso.cloud)'
 # URL settings
 GBIF_API_HOST = 'https://api.gbif.org/v1/'
-# Seconds between pending-file readiness probes
-GBIF_RETRY_SECONDS = 20
-# Maximum number of pending-file readiness probes before giving up this run
-GBIF_FILE_READY_ATTEMPTS = 60
 
-# Main function 
+# Process a ready export or reuse the rolling baseline until the next run
 async def update_occurrences():
-	# Resolve path to rolling occurrence parquet
-	file = os.path.join(GEO_DIR, f"occurrences.parquet")
+	# Only a run with an existing baseline can continue without an export
+	file = os.path.join(GEO_DIR, 'occurrences.parquet')
+	initial = not storage.exists(file)
 	# Ensure local rolling parquet exists when canonical copy is stored in S3
-	if storage.is_s3() and storage.exists(file) and not os.path.isfile(file): storage.ensure_local(file, GEO_DIR)
+	if storage.is_s3() and not initial and not os.path.isfile(file): storage.ensure_local(file, GEO_DIR)
 	# Skip GBIF API update when credentials are missing
 	if not settings.GBIF_USER or not settings.GBIF_PASSWORD:
 		# Soft-skip when we already have a local occurrence baseline
-		if storage.exists(file):
+		if not initial:
 			mesologger.info('GBIF credentials missing, skipping occurrence update and reusing local occurrences.parquet')
 			return
 		# Hard-stop bootstrap when there is no local baseline at all
 		mesologger.info('GBIF credentials missing, skipping occurrence bootstrap')
 		mesologger.info('Register credentials at https://www.gbif.org/user/profile and set them in canopy/secrets.py')
 		raise RuntimeError('No local GBIF occurrences.parquet and no GBIF credentials available')
-	# Bootstrap when no processed occurrence parquet exists yet
-	if not storage.exists(file):
-		# Log bootstrap path
-		mesologger.info(f"No processed GBIF occurrence dataset found")
-		# Resolve the reusable bootstrap archive path
-		bootstrap_zip = os.path.join(TMP_DIR, 'occurrences.zip')
-		# Ignore stale or corrupt bootstrap archives from interrupted downloads
-		if os.path.isfile(bootstrap_zip) and not is_valid_zip(bootstrap_zip):
-			mesologger.info('Existing occurrences.zip is invalid, deleting and re-downloading')
-			os.remove(bootstrap_zip)
-		# Request a bootstrap archive only when no valid local copy remains
-		if not os.path.isfile(bootstrap_zip):
-			# Log API bootstrap request path
-			mesologger.info('Requesting initial GBIF occurrences export via API (plants and fungi only)')
-			# Get auth for entire session
-			auth = BasicAuth(settings.GBIF_USER, settings.GBIF_PASSWORD)
-			# Spawn async http session for bootstrap request polling and download
-			async with aiohttp.ClientSession(auth=auth, headers={"User-Agent": user_agent}) as session:
-				# Load or initialize occurrence manifest
-				manifest = get_manifest() or {}
-				# Request bootstrap export when there is no pending key yet
-				if not manifest.get('current_download_key'):
-					# Start a full initial export limited to required kingdoms and coordinate quality
-					await request_update_from_gbif(session, manifest, initial=True)
-				# Resolve the pending request key
-				pending_key = manifest.get('current_download_key')
-				# Hard-fail bootstrap if GBIF did not accept request creation
-				if not pending_key: raise RuntimeError('Initial GBIF occurrence export request failed')
-				# Resolve ready download URL for pending key
-				url = await get_gbif_download_url(session, manifest)
-				# Hard-fail bootstrap when export is still being prepared
-				if not url: raise RuntimeError('Initial GBIF occurrence export not ready yet please retry in 1 to 2 hours')
-				# Download pending initial export with readiness polling
-				success = await download_pending_occurrence_file(session, url, 'occurrences.zip')
-				# Hard-fail bootstrap when file is not ready/downloadable yet
-				if not success: raise RuntimeError('Initial GBIF occurrence export not ready yet please retry in 1 to 2 hours')
-		# Convert the available bootstrap archive into the rolling geoparquet baseline
-		distill_occurrences()
-		# Load the manifest only after the rolling parquet was written durably
-		manifest = get_manifest() or {}
-		# Commit the export request time when available without advancing state before processing
-		manifest['latest_download'] = manifest.get('latest_download_request') or datetime.now(timezone.utc).isoformat()
-		# Preserve the existing initial-bootstrap completion timestamp behavior
-		manifest['initial_download'] = manifest.get('initial_download') or datetime.now(timezone.utc).isoformat()
-		# Mark the successfully persisted bootstrap archive complete
-		if manifest.get('current_download_key'): manifest['last_processed_download_key'] = manifest.get('current_download_key')
-		# Persist all successful bootstrap state together
-		save_manifest(manifest)
-		# Stop after successful bootstrap
+	# An existing baseline needs its manifest to establish the incremental cutoff
+	manifest = get_manifest() or {}
+	if not initial and not manifest:
+		mesologger.info('No GBIF occurrence manifest found, skipping incremental update')
 		return
-	# Otherwise update existing baseline incrementally
-	mesologger.info(f"Processed GBIF occurrence data found")
-	# Run incremental update flow
-	await get_latest_occurrences(file)
+	# Check the pending export once or submit a new request for a later run
+	async with gbif_session() as session:
+		filename = await get_occurrence_archive(session, manifest, initial)
+	# Without a baseline, geo must wait for a successful bootstrap
+	if not filename:
+		if initial: raise RuntimeError('Initial GBIF occurrence export unavailable, retry on the next run')
+		return
+	# Merge a delta only when the rolling baseline already exists
+	if not initial:
+		process_incremental_update(manifest, filename)
+		return
+	# Persist the full baseline before advancing its cutoff
+	distill_occurrences()
+	manifest['latest_download'] = manifest.get('latest_download_request') or datetime.now(timezone.utc).isoformat()
+	# Preserve the initial completion timestamp across runs
+	manifest['initial_download'] = manifest.get('initial_download') or datetime.now(timezone.utc).isoformat()
+	# Commit the processed key and cutoff together
+	manifest['last_processed_download_key'] = manifest['current_download_key']
+	save_manifest(manifest)
 
-# Persist manifest JSON to disk in one place
-# so all update/bootstrap paths keep state consistently
+# Give GBIF a head start during --download without fetching the baseline or archive
+async def prepare_occurrences():
+	# Ordinary source downloads do not require GBIF credentials
+	if not settings.GBIF_USER or not settings.GBIF_PASSWORD: return
+	# Leave outstanding exports for geo, even if GBIF has already completed them
+	manifest = get_manifest() or {}
+	if pending_download_key(manifest): return
+	# Check storage metadata only to select a bootstrap or delta
+	initial = not storage.exists(os.path.join(GEO_DIR, 'occurrences.parquet'))
+	try:
+		async with gbif_session() as session:
+			await request_update_from_gbif(session, manifest, initial)
+	except (aiohttp.ClientError, TimeoutError) as error:
+		# Geo can still submit the request if GBIF is unavailable during downloads
+		mesologger.error(f'Could not request GBIF occurrence export: {error}')
 
-def save_manifest(manifest: dict):
-	# Write manifest atomically from in-memory dict
-	storage.write_json(os.path.join(GEO_DIR,'manifest.json'), manifest)
-
-# Kick off and wait for an occurrence update
-async def get_latest_occurrences(file):
-	# Get auth for entire session
+# Keep GBIF credentials separate from the shared source download session
+def gbif_session():
 	auth = BasicAuth(settings.GBIF_USER, settings.GBIF_PASSWORD)
-	# Spawn async http session
-	async with aiohttp.ClientSession(auth=auth,headers={"User-Agent": user_agent}) as session:
-		# Get current manifest
-		manifest = get_manifest()
-		# Soft-skip incremental updates if manifest is missing on existing local baseline
-		if not manifest:
-			mesologger.info(f"No GBIF occurrence manifest found, skipping incremental update")
-			return
-		# Check if we have any reason to update, either because we never requested a download yet or it's older than 24h
-		if 'latest_download_request' in manifest and datetime.now(timezone.utc) - datetime.fromisoformat(manifest['latest_download_request']) <= timedelta(days=1):
-			mesologger.info(f"Already requested occurrence update { manifest.get('current_download_key') } within the last 24 hours")
-		# Otherwise request a new dataset download
-		else: await request_update_from_gbif(session, manifest, initial=False)
-		# Check if we have a pending update that hasn't been processed yet
-		if 'last_processed_download_key' not in manifest or manifest.get('current_download_key') != manifest.get('last_processed_download_key'):
-			# Try processing a pending update
-			url = await get_gbif_download_url(session, manifest)
-			# Soft-skip when GBIF is still preparing incremental export
-			if not url:
-				mesologger.info('Incremental GBIF occurrence export not ready yet, will retry in next run')
-				return
-			# Set a filename for pending incremental export
-			filename = f"occurrence_update.{ manifest.get('current_download_key') }.zip"
-			# Download with readiness checks (or reuse existing file)
-			success = await download_pending_occurrence_file(session, url, filename)
-			# Soft-skip when file is still not ready
-			if not success:
-				mesologger.info('Incremental GBIF occurrence export file not ready yet, will retry in next run')
-				return
-			# Process successful incremental zip into rolling geoparquet
-			process_incremental_update(manifest, filename)
+	return aiohttp.ClientSession(auth=auth, headers={'User-Agent': user_agent})
 
-# Start a new GBIF batch job
+# Only a successful merge or bootstrap clears a valid pending export
+def pending_download_key(manifest):
+	key = manifest.get('current_download_key')
+	if key != manifest.get('last_processed_download_key'): return key
+
+# Check an outstanding job before applying the limit on new submissions
+async def get_occurrence_archive(session, manifest, initial):
+	key = pending_download_key(manifest)
+	if key:
+		try:
+			# GBIF reports the final byte count and download link in the job metadata
+			async with session.get(GBIF_API_HOST + 'occurrence/download/' + key) as response:
+				# A missing job cannot produce a download
+				if response.status == 404: job = {'status': 'NOT_FOUND'}
+				else:
+					# Keep the key on temporary API errors
+					response.raise_for_status()
+					job = await response.json()
+		except (aiohttp.ClientError, TimeoutError, ValueError) as error:
+			mesologger.error(f'Could not check GBIF occurrence export {key}: {error}')
+			return
+		# Leave active and suspended jobs pending until the next run
+		status = job.get('status')
+		mesologger.info(f'GBIF occurrence export {key}: {status}')
+		if status == 'SUCCEEDED':
+			# Do not merge an old unpinned export into an XR baseline
+			if job['request'].get('checklistKey') == CHECKLIST_KEY:
+				# Keep incremental archives separate by request key
+				filename = 'occurrences.zip' if initial else f'occurrence_update.{key}.zip'
+				if await download_pending_occurrence_file(job, filename): return filename
+				return
+			mesologger.warning(f'GBIF occurrence export {key} did not select XR')
+		elif status not in ('CANCELLED', 'KILLED', 'FAILED', 'FILE_ERASED', 'NOT_FOUND'): return
+		# Retire only unusable requests without advancing the successful cutoff
+		manifest.pop('current_download_key')
+		save_manifest(manifest)
+	# Keep standalone geo able to request an export without a preceding --download
+	await request_update_from_gbif(session, manifest, initial)
+
+# Start a new GBIF batch job from either download or geo
 async def request_update_from_gbif(session, manifest, initial=False):
+	# Limit new requests, not checks of existing jobs
+	requested = manifest.get('latest_download_request')
+	if requested and datetime.now(timezone.utc) - datetime.fromisoformat(requested) <= timedelta(days=1):
+		mesologger.info('Already requested a GBIF occurrence export within the last 24 hours')
+		return
 	# Log request mode
 	mesologger.info(f"Requesting {'initial' if initial else 'latest'} occurrences from GBIF...")
 	# Build shared predicate base for both initial and incremental runs
 	predicates = [
 		{
+			# Exclude Animalia and its descendants using the XR checklist
+			# December 2026: retain 150 million more records than plants and fungi alone without downloading 2.83 billion animal records
 			"type": "not",
-			"predicate": {
-				"type": "equals",
-				"key": "HAS_GEOSPATIAL_ISSUE",
-				"value": True
-			}
-		},
-		{
-			"type": "in",
-			"key": "KINGDOM_KEY",
-			"values": [0, 5, 6]
+			"predicate": {"type": "equals", "key": "TAXON_KEY", "value": "N", "checklistKey": CHECKLIST_KEY}
 		},
 		{
 			"type": "equals",
@@ -173,7 +160,7 @@ async def request_update_from_gbif(session, manifest, initial=False):
 		{
 			"type": "equals",
 			"key": "OCCURRENCE_STATUS",
-			"value": "PRESENT"
+			"value": "DETECTED"
 		}
 	]
 	# Add MODIFIED cutoff only for incremental updates
@@ -195,6 +182,7 @@ async def request_update_from_gbif(session, manifest, initial=False):
 		"creator": settings.GBIF_USER,
 		"sendNotification": False,
 		"format": "SIMPLE_PARQUET",
+		"checklistKey": CHECKLIST_KEY,
 		"predicate": {
 			"type": "and",
 			"predicates": predicates
@@ -214,201 +202,154 @@ async def request_update_from_gbif(session, manifest, initial=False):
 		# Log success
 		mesologger.info(f"Successfully requested dataset creation { current_download_key } with {'initial' if initial else 'latest'} occurrences from GBIF")
 
-# See if GBIF spawned a URL from which we eventually can download the data
-async def get_gbif_download_url(session,manifest):
-	# Get ID
-	pending_id = manifest.get('current_download_key')
-	# Sanity
-	if not pending_id:
-		mesologger.error(f"ERROR No pending update id found")
-		return	
-	# Log
-	mesologger.info(f"Fetching pending GBIF occurrence update {pending_id}")
-	# Give it 15 minutes
-	end_time = datetime.now() + timedelta(minutes=10)
-	# Start iterating
-	while datetime.now() < end_time:
-		try:
-			# Send request
-			async with session.get(GBIF_API_HOST + 'occurrence/download/request/' + pending_id, allow_redirects=False) as response:
-				# If we get a 302 response and update URL
-				if response.status == 302 and response.headers.get("Location"): return response.headers.get("Location")
-				# Otherwise check if GBIF is trying to tell us something
-				elif response.status == 200: mesologger.info(f"GBIF incremental update status is {await response.text()}")
-				# If download was cancelled, is expired etc
-				else: 
-					# Log
-					mesologger.info(f"GBIF incremental update invalid {await response.text()}")
-					# Reset manifest
-					manifest.pop('current_download_key', None)
-					# Stop here
-					return
-		except Exception as e: mesologger.error(f"Error trying to retrieve GBIF incremental update {pending_id}: {e}")
-		# Show progress
-		mesologger.info(f"Update not yet ready, trying again in {GBIF_RETRY_SECONDS} seconds...")
-		# Wait before next request
-		await asyncio.sleep(GBIF_RETRY_SECONDS)
-
-# Check zip integrity quickly before processing
-# Returns True when zip central directory can be read, False otherwise
-
-def is_valid_zip(path: str) -> bool:
-	# Sanity check file presence
-	if not os.path.isfile(path): return False
+# Reject incomplete downloads before reading the ZIP directory
+def is_valid_zip(path: str, expected_size: int) -> bool:
+	# Check both cached and newly downloaded archives against GBIF's final byte count
+	if not os.path.isfile(path) or os.path.getsize(path) != expected_size: return False
 	# Validate zip central directory
 	try:
 		with zipfile.ZipFile(path, 'r') as z: z.namelist()
 		return True
 	except Exception: return False
 
-# Wait for GBIF file readiness and download with aria
-# Returns True when file exists and is valid, False when still not ready/failed
-async def download_pending_occurrence_file(session, url, filename):
-	# Resolve local file path once
+# Download a completed GBIF export without advancing the processing cutoff
+async def download_pending_occurrence_file(job, filename):
+	# Wait for complete metadata instead of guessing readiness from HTTP headers
+	url = job.get('downloadLink')
+	expected_size = job.get('size') or 0
+	if not url or expected_size <= 0:
+		mesologger.warning('GBIF has not supplied a download link and final size, retrying next run')
+		return False
+	# Reuse an archive after an interrupted processing run only if it matches the job
 	filepath = os.path.join(TMP_DIR, filename)
-	# Reuse previously downloaded file only if zip is valid
-	if is_valid_zip(filepath): return True
-	# Remove stale/corrupt partial zip before retrying download
+	if is_valid_zip(filepath, expected_size): return True
+	# Remove stale or corrupt partial archives before downloading again
 	if os.path.isfile(filepath): os.remove(filepath)
-	# Wait for remote file availability
-	for attempt in range(GBIF_FILE_READY_ATTEMPTS):
-		# Probe download URL headers
-		async with session.head(url) as head_resp:
-			# Check if GBIF now serves a real file with length
-			if head_resp.status == 200:
-				content_length = head_resp.headers.get('Content-Length')
-				if content_length and int(content_length) > 1000: break
-		# Wait unless this was final retry
-		if attempt < (GBIF_FILE_READY_ATTEMPTS - 1):
-			mesologger.info(f"File not ready, checking again in {GBIF_RETRY_SECONDS} seconds...")
-			await asyncio.sleep(GBIF_RETRY_SECONDS)
-	# Stop when file was never ready within wait window
-	else:
-		mesologger.info(f"File still not ready after 20 minutes")
+	# Let the existing downloader handle the transfer
+	if not await aria_download(filename, url, 4, TMP_DIR): return False
+	# Keep the job pending if the transfer was incomplete or the ZIP is unreadable
+	if not is_valid_zip(filepath, expected_size):
+		mesologger.warning(f'GBIF archive {filename} failed size or ZIP validation, retrying next run')
 		return False
-	# Wait for GBIF to report a stable file size before downloading
-	expected_size = 0
-	verify_after_delay = False
-	for size_check in range(30):
-		# Probe current content length
-		async with session.head(url) as size_resp:
-			# Read current file size from GBIF headers
-			if size_resp.status == 200 and size_resp.headers.get('Content-Length'):
-				current_size = int(size_resp.headers['Content-Length'])
-			else: current_size = 0
-		# Skip invalid/empty size responses
-		if current_size <= 1000:
-			mesologger.info(f"GBIF still adding to zip (currently {current_size / (1024**3):.1f}GB), retrying in {GBIF_RETRY_SECONDS} secs...")
-			await asyncio.sleep(GBIF_RETRY_SECONDS)
-			continue
-		# Confirm delayed verification check if we previously saw matching sizes
-		if verify_after_delay:
-			# Proceed only if size remained unchanged after the longer wait
-			if current_size == expected_size:
-				mesologger.info(f"GBIF reports stable size {expected_size:,} bytes for {filename}")
-				break
-			# Reset verification state when size changed again
-			verify_after_delay = False
-			expected_size = current_size
-			mesologger.info(f"GBIF still adding to zip (currently {current_size / (1024**3):.1f}GB), retrying in {GBIF_RETRY_SECONDS} secs...")
-			await asyncio.sleep(GBIF_RETRY_SECONDS)
-			continue
-		# First matching check: pause briefly before final confirmation
-		if current_size == expected_size:
-			mesologger.info(f"GBIF zip looks complete, waiting {GBIF_RETRY_SECONDS} secs to verify...")
-			verify_after_delay = True
-			await asyncio.sleep(GBIF_RETRY_SECONDS)
-			continue
-		# Track latest size and keep polling
-		expected_size = current_size
-		mesologger.info(f"GBIF still adding to zip (currently {current_size / (1024**3):.1f}GB), retrying in {GBIF_RETRY_SECONDS} secs...")
-		await asyncio.sleep(GBIF_RETRY_SECONDS)
-	# Download the file via aria
-	success = await aria_download(filename, url, 4, TMP_DIR)
-	# Treat invalid/corrupt zip as unsuccessful download
-	if success and not is_valid_zip(filepath):
-		mesologger.warning('Download completed but zip validation failed, will retry later')
-		return False
-	# Return download outcome without advancing the processing watermark
-	return bool(success)
+	return True
 
-# Shared extraction: iterate parquet chunks in GBIF zip, filter plantae/fungi with valid coords
+# Decode upcoming Parquet members in parallel and yield them in archive order
+def read_occurrence_files(zip, files, workers, batch_size):
+	columns = [
+		# Existing occurrence processing
+		'gbifid', 'taxonkey', 'kingdom', 'occurrencestatus', 'decimallatitude', 'decimallongitude', 'elevation', 'depth', 'issue',
+		# Geographic quality and provenance
+		'datasetkey', 'coordinateuncertaintyinmeters', 'basisofrecord',
+		# Temporal evidence
+		'year', 'month'
+	]
+	# Each reader decompresses one member and decodes only the selected columns
+	def read(file):
+		return pl.read_parquet(io.BytesIO(zip.read(file)), columns=columns)
+
+	# Keep one batch plus one read per worker in flight instead of queuing the entire ZIP
+	pending = deque()
+	with ThreadPoolExecutor(max_workers=workers) as pool:
+		for file in files:
+			pending.append(pool.submit(read, file))
+			# Wait for the oldest member before submitting more work
+			if len(pending) >= workers + batch_size: yield pending.popleft().result()
+		# Include the last members even when the archive is smaller than one batch
+		while pending: yield pending.popleft().result()
+
+# Apply the same detection and coordinate filters to snapshots and incremental exports
 # Produces temp occurrences table with canonical taxon plus raw GBIF taxon key for synonym auditing
 def extract_from_zip(zip: zipfile.ZipFile, db: duckdb.DuckDBPyConnection):
-	# Load spatial and spawn DB outside of file loop
+	# Keep all inserts on the caller's DuckDB connection
 	db.execute("""
 		INSTALL spatial;
 		LOAD spatial;
 		CREATE TEMP TABLE occurrences (
 			id UBIGINT,
-			taxon UINTEGER,
-			taxon_raw UINTEGER,
-			synonym_for UINTEGER,
+			taxon VARCHAR,
+			taxon_raw VARCHAR,
 			location GEOMETRY,
 			elevation SMALLINT,
-			spatial_issue BOOLEAN DEFAULT FALSE
+			spatial_issue BOOLEAN DEFAULT FALSE,
+			datasetkey VARCHAR,
+			coordinateuncertaintyinmeters DOUBLE,
+			basisofrecord VARCHAR,
+			year INTEGER,
+			month INTEGER
 		);
 	""")
-	# Logging
-	counter = 1
-	total = len(zip.filelist)
-	# Track extracted occurrence count for progress and final summary
-	occurrence_count = 0
-	# Iterate through all files
-	for file in zip.filelist:
-		# Ignore empty files
-		if file.file_size == 0: continue
-		# Read file as Polars dataframe
-		df = pl.read_parquet(io.BytesIO(zip.read(file.filename)))
-		# Add rows while parsing malformed taxonomy keys as NULL
+	# Exclude empty ZIP entries from both extraction and progress counts
+	files = [file for file in zip.filelist if file.file_size]
+	total = len(files)
+	counter = 0
+	# Use the Wikidata worker ratio and leave CPU capacity for Polars and DuckDB
+	workers = max(1, (resources()[0] or 1) // 3)
+	# Larger batches increased peak memory without improving throughput
+	batch_size = min(workers, 10)
+	mesologger.info(f"Reading occurrences with {workers} readers in batches of {batch_size} files")
+	# Insert one batch at a time without copying the decoded columns into contiguous arrays
+	for frames in batched(read_occurrence_files(zip, files, workers, batch_size), batch_size):
+		df = pl.concat(frames, rechunk=False)
+		# Preserve XR usage keys as text, including keys that contain only digits
 		db.execute("""
 			INSERT INTO occurrences BY NAME
 			SELECT
 				-- Unique occurrence ID
 				gbifid AS id,
-				-- Keep raw numeric GBIF taxon key for deterministic post-extract synonym mapping
-				TRY_CAST(taxonkey AS UINTEGER) AS taxon_raw,
-				-- Seed canonical taxon from raw key, then overwrite only synonym rows
-				TRY_CAST(taxonkey AS UINTEGER) AS taxon,
-				-- Fill synonym target key after extraction when raw key is a synonym
-				CAST(NULL AS UINTEGER) AS synonym_for,
+				-- Keep the original XR usage even when it points to another accepted taxon
+				taxonkey AS taxon_raw,
+				-- Use the original key until the accepted target is known
+				taxonkey AS taxon,
 				-- 3 digits gives us about ~71m lon and ~111 meters lat, which is more than enough for 1-10km grids
 				-- and 30 arcsecond (~594 meters lon x  ~926 meters lat) lookups
 				ST_Point(ROUND(decimallongitude, 3),ROUND(decimallatitude, 3)) AS location,
 				COALESCE(elevation,depth * -1) AS elevation,
-				-- Add entries with issues as fallback but we filter most in later distillation
-				list_contains(issue, 'HAS_GEOSPATIAL_ISSUE') AS spatial_issue
-			-- Filter for plants and fungi with valid coordinates, excluding 0/0 null island junk
-			FROM df WHERE kingdom IN ('Plantae','Fungi','Incertae sedis')
+				-- Keep country mismatches and GBIF-corrected coordinates eligible for geo
+				COALESCE(list_has_any(issue, [
+					'ZERO_COORDINATE',
+					'COORDINATE_OUT_OF_RANGE',
+					'COORDINATE_INVALID',
+					'SUSPECTED_SWAPPED_COORDINATE',
+					'SUSPECTED_NEGATED_LONGITUDE',
+					'SUSPECTED_NEGATED_LATITUDE'
+				]), FALSE) AS spatial_issue,
+				-- Retain source and date evidence without changing geo eligibility
+				datasetkey, coordinateuncertaintyinmeters, basisofrecord, year, month
+			FROM df
+			-- Exclude animals but retain detections with an unknown kingdom
+			WHERE kingdom IS DISTINCT FROM 'Animalia'
+			AND occurrencestatus = 'DETECTED'
 			AND decimallatitude IS NOT NULL AND decimallongitude IS NOT NULL
 			AND NOT ST_Equals(ST_Point(decimallongitude, decimallatitude), ST_Point(0, 0));
 		""")
-		# Log, but query only every 10 files
-		if counter % 10 == 0 or counter == 1: occurrence_count = db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]
+		# Count only inserted files, including the final partial batch
+		counter += len(frames)
+		# Release decoded columns before collecting the next batch
+		del df, frames
+		# Report the retained row count after each insert
+		occurrence_count = db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]
 		mesologger.info(f"Extracted {occurrence_count:,} occurrences from {counter} of {total} files", extra={'sameline': True})
-		# Iterate 
-		counter += 1
 	# Refresh final row and unmatched-key counts in one scan for accurate logging
 	occurrence_count, unmatched_taxon_count = db.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE taxon IS NULL) FROM occurrences").fetchone()
 	# Print final extraction summary on the same carriage-return line as progress output
 	mesologger.info(f"Successfully extracted {occurrence_count:,} occurrences from {total} files".ljust(96), extra={'sameline': True})
-	# Report rows that downstream numeric taxonomy joins cannot match
-	if unmatched_taxon_count: mesologger.warning(f"Extracted {unmatched_taxon_count:,} occurrences with NULL or unparseable taxonkeys")
+	# Report rows that downstream taxonomy joins cannot match
+	if unmatched_taxon_count: mesologger.warning(f"Extracted {unmatched_taxon_count:,} occurrences with NULL taxonkeys")
 	# Resolve synonyms to accepted GBIF keys once during ingest so geo stage can stay simple
 	resolve_occurrence_taxonkeys(db)
 	# Finish progress line with newline
 	
 
-# Resolve canonical GBIF occurrence taxon keys using processed GBIF acceptedNameUsage mapping
-# Synonym rows get mapped to acceptedNameUsageID, non-synonyms keep their raw key
+# Resolve XR usages with an accepted_raw target and keep all other keys unchanged
 # This keeps geo stage lightweight and avoids heavy synonym joins during habitat processing
 def resolve_occurrence_taxonkeys(db: duckdb.DuckDBPyConnection):
-	# Resolve latest processed GBIF backbone parquet used for synonym mapping
+	# Find the processed GBIF taxonomy for synonym mapping
 	gbif_file = get_file('gbif', PROCESSED_DIR)
-	# Fall back to raw keys when GBIF backbone is unavailable
 	if not gbif_file:
+		# Require the taxonomy outside debug mode
+		if not settings.DEBUG: raise FileNotFoundError('No processed GBIF taxonomy found')
+		# Debug runs can keep the raw keys assigned during extraction
 		mesologger.warning('No processed GBIF parquet found, using raw occurrence taxon keys')
-		db.execute("UPDATE occurrences SET taxon = taxon_raw")
 		return
 	# Build GBIF parquet path and URL for DuckDB reads (local path or s3 URL)
 	gbif_path = os.path.join(PROCESSED_DIR, gbif_file)
@@ -420,32 +361,23 @@ def resolve_occurrence_taxonkeys(db: duckdb.DuckDBPyConnection):
 	try:
 		db.execute(f"""
 			CREATE TEMP TABLE gbif_synonym_map AS
-			SELECT
-				CAST(id_raw AS UINTEGER) AS synonym_key,
-				MIN(CAST(accepted_raw AS UINTEGER)) AS accepted_key
+			SELECT id_raw AS synonym_key, accepted_raw AS accepted_key
 			FROM read_parquet('{gbif_url}')
-			WHERE status_clean = 'synonym' AND accepted_raw IS NOT NULL
-			GROUP BY 1;
+			WHERE accepted_raw IS NOT NULL;
 		""")
 		# Update synonym rows with scalar-subquery mapping (winner in ABTEST11)
 		db.execute("""
 			UPDATE occurrences
-			SET
-				synonym_for = (
-					SELECT m.accepted_key
-					FROM gbif_synonym_map m
-					WHERE m.synonym_key = occurrences.taxon_raw
-				),
-				taxon = COALESCE((
-					SELECT m.accepted_key
-					FROM gbif_synonym_map m
-					WHERE m.synonym_key = occurrences.taxon_raw
-				), taxon_raw)
+			SET taxon = COALESCE((
+				SELECT m.accepted_key
+				FROM gbif_synonym_map m
+				WHERE m.synonym_key = occurrences.taxon_raw
+			), taxon_raw)
 			WHERE taxon_raw IN (SELECT synonym_key FROM gbif_synonym_map);
 		""")
 		# Optionally collect mapped row count in verbose mode only to avoid an extra full scan
 		if settings.VERBOSE:
-			mapped_count = db.execute("SELECT COUNT(*) FROM occurrences WHERE synonym_for IS NOT NULL").fetchall()[0][0]
+			mapped_count = db.execute("SELECT COUNT(*) FROM occurrences WHERE taxon != taxon_raw").fetchall()[0][0]
 			mesologger.info(f"Mapped {mapped_count:,} occurrence rows to accepted GBIF synonym targets")
 		# Otherwise keep log lightweight for large daily runs
 		else: mesologger.info("Mapped synonym occurrence keys to accepted GBIF targets")
@@ -477,12 +409,6 @@ def process_incremental_update(manifest,filename):
 				LOAD spatial;
 				CREATE TABLE existing_occurrences AS SELECT * FROM existing_occurrence_parquet;
 			""")
-			# Keep incremental merge compatible with old rolling files that predate synonym-mapped key columns
-			db.execute("""
-				ALTER TABLE existing_occurrences ADD COLUMN IF NOT EXISTS taxon UINTEGER;
-				ALTER TABLE existing_occurrences ADD COLUMN IF NOT EXISTS taxon_raw UINTEGER;
-				ALTER TABLE existing_occurrences ADD COLUMN IF NOT EXISTS synonym_for UINTEGER;
-			""")
 			count = db.execute("SELECT COUNT(*) FROM existing_occurrences").fetchone()[0]
 			mesologger.info(f"Loaded {count:,} occurrences from existing {os.path.join(GEO_DIR,'occurrences.parquet')}")
 			# Count incoming rows that match existing occurrence ids
@@ -498,10 +424,14 @@ def process_incremental_update(manifest,filename):
 				UPDATE existing_occurrences
 				SET taxon = occurrences.taxon,
 					taxon_raw = occurrences.taxon_raw,
-					synonym_for = occurrences.synonym_for,
 					location = occurrences.location,
 					elevation = occurrences.elevation,
-					spatial_issue = occurrences.spatial_issue
+					spatial_issue = occurrences.spatial_issue,
+					datasetkey = occurrences.datasetkey,
+					coordinateuncertaintyinmeters = occurrences.coordinateuncertaintyinmeters,
+					basisofrecord = occurrences.basisofrecord,
+					year = occurrences.year,
+					month = occurrences.month
 				FROM occurrences WHERE existing_occurrences.id = occurrences.id;
 			""")
 			# Log how many incoming occurrences mapped to existing ids
@@ -550,4 +480,9 @@ def get_manifest() -> dict:
 		return storage.read_json(os.path.join(GEO_DIR,'manifest.json'))
 	# Error logging
 	except FileNotFoundError: mesologger.error(f"No GBIF occurrence manifest found")
-	except json.JSONDecodeError: mesologger.error(f"GBIF occurrence manifest corrupted")	
+	except json.JSONDecodeError: mesologger.error(f"GBIF occurrence manifest corrupted")
+
+# Persist the same manifest for bootstrap and incremental updates
+def save_manifest(manifest: dict):
+	# Write manifest atomically from in-memory dict
+	storage.write_json(os.path.join(GEO_DIR,'manifest.json'), manifest)

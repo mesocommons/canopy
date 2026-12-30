@@ -33,19 +33,19 @@ import polars as pl
 
 # Main kingdoms (used if we execute steps per kingdom instead of overall data)
 kingdoms = ['plantae','fungi']
-# Who we trust with names etc, ordinality is a tie breaker
-core_authorities = ['ipni','wcvp','powo','wfo','col','gbif','tropicos','fungorum','mycobank','wikidata','inaturalist','gbiflegacy']
-# Other IDs we add 
+# Current authorities vote on taxonomy. Earlier sources break ties.
+core_authorities = ['ipni','wcvp','powo','wfo','col','gbif','tropicos','fungorum','mycobank','wikidata','inaturalist']
+# Attach supplementary IDs from Wikidata after UUID consolidation.
 additional_ids = [
-	'ncbi_id', 'eol_id', 'itis_id', 'iucn_id', 'usda_id', 'grin_id', 'bold_id', 'eppo_id', 'plantfinder_id', 
+	'gbiflegacy_id', 'ncbi_id', 'eol_id', 'itis_id', 'iucn_id', 'usda_id', 'grin_id', 'bold_id', 'eppo_id', 'plantfinder_id',
 	'plantlist_id', 'pfaf_id', 'rhs_id', 'fna_id', 'foc_id', 'apni_id', 'nzor_id', 'otol_id'
 ]
 # IDs we create as UINTEGER instead of VARCHAR
 int_ids = [
 	# Core
-	'fungorum_id', 'wcvp_id', 'tropicos_id', 'mycobank_id', 'inaturalist_id', 'gbiflegacy_id',
+	'fungorum_id', 'wcvp_id', 'tropicos_id', 'mycobank_id', 'inaturalist_id',
 	# Additional
-	'ncbi_id', 'eol_id',  'itis_id', 'iucn_id', 'bold_id', 'plantfinder_id', 'fna_id', 'foc_id','otol_id',
+	'gbiflegacy_id', 'ncbi_id', 'eol_id', 'itis_id', 'iucn_id', 'bold_id', 'plantfinder_id', 'fna_id', 'foc_id','otol_id',
 	'rhs_id', 'apni_id'
 ]
 # Flags we support
@@ -141,7 +141,7 @@ def load_map_sources(results: dict, db: duckdb.DuckDBPyConnection):
 
 def load_enrich_sources(results: dict, db: duckdb.DuckDBPyConnection):
 	# Extra source for enrichment
-	for source in ['iucn','ncbi']: load_parquet(results,db,source)
+	for source in ['iucn','ncbi','gbiflegacy']: load_parquet(results,db,source)
 
 def basic_consensus(results: dict, db: duckdb.DuckDBPyConnection):
 	mesologger.info(f"############### Creating basic consensus ###############")
@@ -184,7 +184,7 @@ def initial_backbone(results: dict, db: duckdb.DuckDBPyConnection):
 	""")
 	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'ipni'").fetchone()[0]:,} plant names from IPNI""")
 	# Count both fungal and plant names from the registry
-	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'fungorum'").fetchone()[0]:,} names from Index Fungorum""")
+	mesologger.info(f"""Added {db.execute("SELECT COUNT(*) FROM meso WHERE source = 'fungorum'").fetchone()[0]:,} fungi names from Index Fungorum""")
 
 	# Add WCVP plants that are not (yet) in IPNI
 	db.execute(f"""
@@ -381,17 +381,13 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 	if settings.VERBOSE: db.sql(f"SUMMARIZE wikidata").show(max_rows=60)
 	# Make sure we have the wikidata column
 	db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS wikidata_id VARCHAR;""")
-	# Add ncbi for protein lookups etc
-	id_authorities = core_authorities + ['ncbi']
-	# Wikidata has no WCVP ID and keeps XR (P14607) separate from the frozen Backbone (P846)
-	wikidata_authorities = [a for a in id_authorities if a not in ('wikidata','wcvp')]
+	# Skip Wikidata itself and WCVP because Wikidata has no WCVP ID.
+	wikidata_authorities = [a for a in core_authorities if a not in ('wikidata','wcvp')]
 	# These plant registries do not supply a kingdom column
 	plant_only = ('ipni','wcvp','wfo')
 	# Resolve Wikidata kingdoms from the same external IDs that we can copy to meso
 	kingdom_links = []
 	for authority in wikidata_authorities:
-		# NCBI does not supply a kingdom in the processed data
-		if authority == 'ncbi': continue
 		# Plant registry IDs identify the kingdom even when the local record is missing
 		if authority in plant_only:
 			kingdom_links.append(f"SELECT id_raw, 'plantae' AS kingdom FROM wikidata WHERE {authority}_id IS NOT NULL")
@@ -417,7 +413,7 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 		WHERE l.first_kingdom IS NOT DISTINCT FROM l.last_kingdom;
 	""")
 	# Do this in batches to avoid ORs
-	for source in id_authorities:
+	for source in core_authorities:
 		id = f"{source}_id"
 		# Make sure we have all other needed columns
 		db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS {id} {'UINTEGER' if id in int_ids else 'VARCHAR'};""")
@@ -476,9 +472,9 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 	""")
 	mesologger.info(f"Supplemented existing sources with IDs from Wikidata")
 	# Also try backfilling based on name from each source dataset
-	for authority in id_authorities:
-		# Don't do Wikidata again, and we can also be sure to have 100% of ipni and fungorum when we started the table
-		if authority in ['wikidata','ipni','fungorum','ncbi']: continue
+	for authority in core_authorities:
+		# Wikidata already ran, and the backbone includes all IPNI and Fungorum records.
+		if authority in ['wikidata','ipni','fungorum']: continue
 		before = db.execute(f"SELECT COUNT({authority}_id) FROM meso").fetchone()[0]
 		# Match the source kingdom before ranking same-name records
 		authority_kingdom = "'plantae'" if authority in plant_only else 'a.kingdom'
@@ -569,8 +565,8 @@ def create_hashes(results: dict, db: duckdb.DuckDBPyConnection):
 			CREATE TEMP TABLE deduped AS SELECT
 				id_meso,
 				FIRST(source ORDER BY non_null_count DESC, authority_count DESC) AS source,
-				-- All core IDs plus NCBI
-				{', '.join([f'FIRST({id}_id ORDER BY non_null_count DESC, authority_count DESC) AS {id}_id' for id in core_authorities + ['ncbi']])},
+				-- Keep the preferred row's core IDs for enrichment.
+				{', '.join([f'FIRST({id}_id ORDER BY non_null_count DESC, authority_count DESC) AS {id}_id' for id in core_authorities])},
 				-- Votes  
 				{', '.join([f'FIRST({consensus} ORDER BY non_null_count DESC, authority_count DESC) AS {consensus}' for consensus in votes_held])},
 				-- Kingdom
@@ -581,9 +577,9 @@ def create_hashes(results: dict, db: duckdb.DuckDBPyConnection):
 			FROM (
 				SELECT *,
 					-- Count non-null authority IDs
-					({' + '.join([f'CASE WHEN {id}_id IS NOT NULL THEN 1 ELSE 0 END' for id in core_authorities + ['ncbi']])}) AS authority_count,
+					({' + '.join([f'CASE WHEN {id}_id IS NOT NULL THEN 1 ELSE 0 END' for id in core_authorities])}) AS authority_count,
 					-- Count all non-null columns
-					({' + '.join([f'CASE WHEN {col} IS NOT NULL THEN 1 ELSE 0 END' for col in ['source'] + [f'{id}_id' for id in core_authorities + ['ncbi']] + votes_held + ['kingdom', 'wikidata_pagecount']])}) AS non_null_count
+					({' + '.join([f'CASE WHEN {col} IS NOT NULL THEN 1 ELSE 0 END' for col in ['source'] + [f'{id}_id' for id in core_authorities] + votes_held + ['kingdom', 'wikidata_pagecount']])}) AS non_null_count
 				FROM meso 
 				WHERE dedupe
 			) ranked GROUP BY id_meso;
@@ -655,7 +651,7 @@ def enrich(results: dict, db: duckdb.DuckDBPyConnection):
 	for tdwgcolumn in ['native_to','regions']:
 		# Avoid list defaults in ALTER TABLE here because DuckDB can hit non-flat vector internal errors
 		db.execute(f"""ALTER TABLE meso ADD COLUMN IF NOT EXISTS { tdwgcolumn } VARCHAR[];""")
-		for source in ['col','gbif','wcvp']:
+		for source in ['col','gbif','wcvp','gbiflegacy']:
 			db.execute(f"""
 				UPDATE meso
 				SET { tdwgcolumn } = list_distinct(list_concat(COALESCE(meso.{ tdwgcolumn }, ARRAY[]::VARCHAR[]), COALESCE({source}.{ tdwgcolumn }, ARRAY[]::VARCHAR[])))
@@ -693,7 +689,7 @@ def reduce_vernacular(results: dict, db: duckdb.DuckDBPyConnection):
 	db.execute(f"""CREATE TEMP TABLE quality_vernacular (id_meso UUID, name_consensus VARCHAR, lang VARCHAR, names VARCHAR[]);""")
 	current_count = 0
 	# Fold in iNat, IUCN, GBIF, NCBI and CoL names, also A/B tested (the prefilter helps a lot here)
-	for source in ['inaturalist','iucn','gbif','ncbi','col']:
+	for source in ['inaturalist','iucn','gbif','ncbi','col','gbiflegacy']:
 		db.execute(f"""
 			INSERT INTO quality_vernacular BY NAME 
 			SELECT 

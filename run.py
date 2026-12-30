@@ -86,6 +86,11 @@ async def main(argv=None):
 		run_processing = args.process or args.download or run_full_default
 		# Start dataset execution stage when requested
 		if run_processing:
+			# Let GBIF prepare the export while all other sources download
+			if args.download and not args.dataset:
+				# Submission alone is not a source refresh and must not advance the checkpoint
+				from .datasets.occurrences import prepare_occurrences
+				await prepare_occurrences()
 			# Build optional user-agent header set for outbound source requests
 			session_headers = {'User-Agent': settings.HTTP_USER_AGENT} if settings.HTTP_USER_AGENT else None
 			# Reuse one HTTP session across all dataset handlers

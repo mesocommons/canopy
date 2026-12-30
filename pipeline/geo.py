@@ -418,7 +418,7 @@ def build_habitat_species_up_guarded(occurrence_rolled: pl.DataFrame, parentage:
 		db.execute("""
 			CREATE TEMP TABLE accum AS
 			SELECT
-				CAST(NULL AS UINTEGER) AS gbif_id,
+				CAST(NULL AS VARCHAR) AS gbif_id,
 				CAST(NULL AS UINTEGER) AS tile_id,
 				CAST(NULL AS DOUBLE) AS center_lng,
 				CAST(NULL AS DOUBLE) AS center_lat,
@@ -822,7 +822,7 @@ def cluster_worker(record: tuple) -> dict:
 	# Cluster low-tile fallback taxa using raw occurrence path
 	else: centroids = cluster_points_raw(x_coords, y_coords)
 	# Return clustered row payload
-	return {'gbif_id': int(gbif_id), 'centroids': centroids}
+	return {'gbif_id': gbif_id, 'centroids': centroids}
 
 # Compute mixed centroid outputs from staged habitat, raw fallback, and direct raw parquets
 def find_clusters_from_parquet(habitat_path: str, raw_fallback_path: str, direct_raw_path: str) -> pl.DataFrame:
@@ -884,15 +884,15 @@ def find_clusters_from_parquet(habitat_path: str, raw_fallback_path: str, direct
 		# Yield weighted clustering records first
 		for row in weighted_arrays.iter_rows(named=True):
 			# Emit weighted payload expected by worker function
-			yield ('weighted', int(row['gbif_id']), row['x'], row['y'], row['w'])
+			yield ('weighted', row['gbif_id'], row['x'], row['y'], row['w'])
 		# Yield raw fallback clustering records second
 		for row in raw_fallback_arrays.iter_rows(named=True):
 			# Emit raw payload expected by worker function
-			yield ('raw', int(row['gbif_id']), row['x'], row['y'], None)
+			yield ('raw', row['gbif_id'], row['x'], row['y'], None)
 		# Yield direct raw clustering records third
 		for row in direct_raw_arrays.iter_rows(named=True):
 			# Emit direct raw payload expected by worker function
-			yield ('raw', int(row['gbif_id']), row['x'], row['y'], None)
+			yield ('raw', row['gbif_id'], row['x'], row['y'], None)
 	# Choose worker count from CPU capacity (same pattern as high-throughput importer stages)
 	workers = max(1, (os.cpu_count() or 2) - 1)
 	# Cap Windows worker fan-out to reduce CreateProcess WinError 8 under high memory pressure

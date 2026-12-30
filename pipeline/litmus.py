@@ -130,7 +130,7 @@ checks = [
 		'wikidata_exact_name_id_stability',
 		"""
 		-- Return stable accepted species whose Wikidata/source IDs drifted away from exact-name assignments.
-		WITH expected(name_consensus, id_meso, wikidata_id, gbif_id, col_id, inaturalist_id, wcvp_id, powo_id, wfo_id) AS (VALUES ('averrhoa carambola','39d0a0ff-4b49-5f9e-ad22-2b0030ee3d03'::UUID,'Q159447',9407103,'K327',146977,2666746,'371870-1','wfo-0000557405'),('comarum palustre','b2f0c3e6-94ae-56c7-8c2c-bfd7c3684ea7'::UUID,'Q18198979',3020532,'XDR2',62213,2943891,'63773-2','wfo-0000985679'),('fragaria ananassa','a543c1c8-9afb-5e04-b571-479ddbeefe02'::UUID,'Q13158',3029912,'6JK32',55366,2948609,'30117681-2','wfo-0001005541'),('neottia ovata','37d7eea7-4649-53c5-b87b-5ff49e28457c'::UUID,'Q15502088',2816250,'CDR5G',341154,134271,'645363-1','wfo-0000250598'),('tetragonia tetragonoides','6c589398-8031-552b-a790-18e91e691536'::UUID,'Q278283',5554574,'7C2YJ',418653,2445492,'364795-1','wfo-0000414976'))
+		WITH expected(name_consensus, id_meso, wikidata_id, gbif_id, col_id, inaturalist_id, wcvp_id, powo_id, wfo_id) AS (VALUES ('averrhoa carambola','39d0a0ff-4b49-5f9e-ad22-2b0030ee3d03'::UUID,'Q159447','K327','K327',146977,2666746,'371870-1','wfo-0000557405'),('comarum palustre','b2f0c3e6-94ae-56c7-8c2c-bfd7c3684ea7'::UUID,'Q18198979','XDR2','XDR2',62213,2943891,'63773-2','wfo-0000985679'),('fragaria ananassa','a543c1c8-9afb-5e04-b571-479ddbeefe02'::UUID,'Q13158','6JK32','6JK32',55366,2948609,'30117681-2','wfo-0001005541'),('neottia ovata','37d7eea7-4649-53c5-b87b-5ff49e28457c'::UUID,'Q15502088','CDR5G','CDR5G',341154,134271,'645363-1','wfo-0000250598'),('tetragonia tetragonoides','6c589398-8031-552b-a790-18e91e691536'::UUID,'Q278283','7C2YJ','7C2YJ',418653,2445492,'364795-1','wfo-0000414976'))
 		SELECT e.name_consensus, e.id_meso, m.wikidata_id, m.gbif_id, m.col_id, m.inaturalist_id, m.wcvp_id, m.powo_id, m.wfo_id
 		FROM expected e
 		LEFT JOIN meso m ON m.id_meso = e.id_meso
@@ -245,8 +245,8 @@ checks = [
 	(
 		'gbif_name_id_and_geo_sentinels',
 		"""
-		-- atropa belladonna caucasica (3802658), cynodon nlemfuensis nlemfuensis (7226806), dudleya abramsii murina (4199721), puccinia striiformis striiformis (7187198), prunus armeniaca (7818643), claviceps purpurea (9378152), hibiscus sabdariffa (3152582), mentha piperita (8707933), citrus aurantium (8077391), daucus carota sativus (6550056)
-		WITH expected(name_consensus, gbif_id) AS (VALUES ('atropa belladonna caucasica',3802658),('cynodon nlemfuensis nlemfuensis',7226806),('dudleya abramsii murina',4199721),('puccinia striiformis striiformis',7187198),('prunus armeniaca',7818643),('claviceps purpurea',9378152),('hibiscus sabdariffa',3152582),('mentha piperita',8707933),('citrus aurantium',8077391),('daucus carota sativus',6550056))
+		-- Check each accepted name against its exact COL XR usage key.
+		WITH expected(name_consensus, gbif_id) AS (VALUES ('atropa belladonna caucasica','5FV9V'),('cynodon nlemfuensis nlemfuensis','7LLSZ'),('dudleya abramsii murina','5GZQB'),('puccinia striiformis striiformis','SNZBM'),('prunus armeniaca','4N8NW'),('claviceps purpurea','VVFY'),('sabdariffa gossypiifolia','KZJLJ'),('mentha piperita','72ZGR'),('citrus aurantium','VMN6'),('daucus carota sativus','BMQWM'))
 		SELECT e.name_consensus, e.gbif_id
 		FROM expected e LEFT JOIN meso m ON m.accepted AND m.name_consensus = e.name_consensus AND m.gbif_id = e.gbif_id
 		WHERE m.gbif_id IS NULL OR m.geo IS NULL OR ((COALESCE(json_array_length(json_extract(m.geo, '$.habitat')), 0) = 0) AND (COALESCE(json_array_length(json_extract(m.geo, '$.centroids')), 0) = 0))
