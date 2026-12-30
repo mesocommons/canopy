@@ -182,14 +182,16 @@ def mesologger_setup(platform='CANOPY'):
 	dsn = _resolve_sentry_dsn()
 	# Initialize sentry once when configured and dependency is available
 	if dsn and sentry_sdk and not sentry_sdk.is_initialized():
+		# Keep console logging available without the optional SDK
+		from sentry_sdk.integrations.logging import LoggingIntegration
 		# Initialize sentry with importer-specific defaults
 		sentry_sdk.init(
 			dsn=dsn,
 			environment=_resolve_sentry_environment(dsn),
 			release=_resolve_sentry_release(),
-			send_default_pii=False,
+			# Send INFO and above to Logs and breadcrumbs, but only ERROR and above to Issues
+			integrations=[LoggingIntegration(level=logging.INFO, breadcrumb_level=logging.INFO, event_level=logging.ERROR)],
 			traces_sample_rate=0.0,
-			enable_logs=True,
 		)
 		# Tag importer logs by runtime surface for Sentry filtering
 		sentry_sdk.set_tag('component', platform.lower())
