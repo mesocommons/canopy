@@ -661,17 +661,12 @@ def enrich(results: dict, db: duckdb.DuckDBPyConnection):
 		db.execute(f"""UPDATE meso SET { tdwgcolumn } = NULL WHERE len({ tdwgcolumn }) = 0;""")
 		sql = f"SELECT COUNT(*) FROM meso WHERE { tdwgcolumn } IS NOT NULL"
 		mesologger.info(f"""Added { tdwgcolumn } to {db.execute(sql).fetchone()[0]:,} entries""")
-	# Add IUCN status and assessment ID for building direct redlist links
-	db.execute(f"""
+	# Preserve the release column order. Fill both fields after name deduplication.
+	db.execute("""
 		CREATE TYPE iucn_status_enum AS ENUM ('LC', 'EW', 'CR', 'VU', 'EN', 'EX', 'DD', 'NT');
 		ALTER TABLE meso ADD COLUMN iucn_status iucn_status_enum;
 		ALTER TABLE meso ADD COLUMN iucn_assessment UINTEGER;
-		UPDATE meso SET 
-			iucn_status = iucn.iucn_status,
-			iucn_assessment = iucn.iucn_assessment
-		FROM iucn iucn WHERE meso.iucn_id IS NOT NULL AND meso.iucn_id = iucn.id_raw;
 	""")
-	mesologger.info(f"""Added IUCN status to {db.execute("SELECT COUNT(iucn_status) FROM meso").fetchone()[0]:,} entries""")
 
 
 # Merge and deduplicate all vernacular names
@@ -1097,7 +1092,7 @@ def dedupe_names(results: dict, db: duckdb.DuckDBPyConnection, rerun: bool = Fal
 	""")
 	mesologger.info(f"Picked {db.sql("SELECT COUNT(*) FROM preferred_rows").fetchall()[0][0]:,} rows to use")
 	# Create backfill values
-	extra_mode_values = ['wikipedia_page','iucn_status','common_name','wikicommons','wikispecies','bhl_page','qauthor'] + higher_ranks
+	extra_mode_values = ['wikipedia_page','common_name','wikicommons','wikispecies','bhl_page','qauthor'] + higher_ranks
 	db.execute(f"""
 		CREATE TEMP TABLE backfill_values AS 
 		SELECT 
@@ -1260,6 +1255,14 @@ def consolidate_parents(results: dict, db: duckdb.DuckDBPyConnection):
 # Carefully add any potential missing name matches from GBIF, NCBI etc, ie sources that we use for climate and research, as well as missing parents after cleaning them up
 def polish(results: dict, db: duckdb.DuckDBPyConnection):
 	mesologger.info(f"############### Polishing results ###############")
+	# Use the final IUCN ID, including IDs inherited during name deduplication.
+	db.execute("""
+		UPDATE meso SET
+			iucn_status = iucn.iucn_status,
+			iucn_assessment = iucn.iucn_assessment
+		FROM iucn WHERE meso.iucn_id IS NOT NULL AND meso.iucn_id = iucn.id_raw;
+	""")
+	mesologger.info(f"""Added IUCN status to {db.execute("SELECT COUNT(iucn_status) FROM meso").fetchone()[0]:,} entries""")
 	# Add missing GBIF / NCBI IDs by name
 	# Those two are essentials we derive obeservations and thus climate from GBIF, and all protein lookups from NCBI
 	for source in ['gbif','ncbi']:

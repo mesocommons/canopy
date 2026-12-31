@@ -290,6 +290,10 @@ def _diff_full(db, kind, cur_path, prev_path, prev_parquet, id_col='id_raw', nam
 	rekey_cols = tracked_cols + rekey_context_cols
 	# Project tracked and rekey-context columns into one joined table for downstream tagging
 	tracked_select = ', ' + ', '.join(rekey_cols) if rekey_cols else ''
+	# !!! REMOVE ONCE FIRST NEW COL BASED GBIF IS PUBLISHED !!!
+	# Compare numeric Backbone IDs with XR text IDs until the published baseline uses XR
+	if prev_parquet.startswith('gbif.'): tracked_select = tracked_select.replace('parent_raw', 'parent_raw::VARCHAR AS parent_raw')
+	if prev_parquet.startswith('wikidata.'): tracked_select = tracked_select.replace('gbif_id', 'gbif_id::VARCHAR AS gbif_id')
 	# Enable generic source-id rekey detection only for source diffs keyed by id_raw
 	rekey_enabled = id_col == 'id_raw' and not prefilter_scope and bool(rekey_cols)
 	# Build equality predicates for matching new/deleted rows whose content did not change

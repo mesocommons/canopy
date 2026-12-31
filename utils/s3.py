@@ -178,6 +178,8 @@ class S3Storage:
 			config=Config(
 				# Force Signature V4
 				signature_version='s3v4',
+				# Allow more time for transient S3 gateway errors to clear
+				retries={'mode': 'standard', 'total_max_attempts': 10},
 				# Match Hetzner guidance for payload signing and virtual host style
 				s3={'payload_signing_enabled': False, 'addressing_style': 'virtual'},
 			),
