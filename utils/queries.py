@@ -131,6 +131,23 @@ def name_cleanup(db: duckdb.DuckDBPyConnection, source: dict):
 		db.execute(f"DELETE FROM {source['name']} WHERE name_clean = '';")
 		mesologger.info(f"Deleted {delete_count:,} entries with empty {source['name']} name")
 
+# Remove publication years from authorship while preserving author teams and basionym parentheses
+def author_cleanup(db: duckdb.DuckDBPyConnection, source: dict):
+	# Include abbreviated ranges and citation suffixes such as 1915-20 and 2004b
+	year = r'[0-9]{4}(-[0-9]{2,4})?[a-z]?\b'
+	# Remove brackets only when they enclose the year alone
+	pattern = rf',*\s*(\({year}\)|\[{year}\]|{year})\.?'
+	# Clean dated citations without changing the separately resolved publication year
+	count = db.execute(f"""
+		UPDATE {source['name']} SET author_raw = NULLIF(trim(regexp_replace(author_raw, '{pattern}', '', 'g')), '')
+		WHERE regexp_matches(author_raw, '{year}')
+	""").fetchall()[0][0]
+	if count: mesologger.info(f"Removed years from {count:,} authorships in {source['name']}")
+	# Exclude citations that still contain digits from the authorship vote
+	sql = f"UPDATE {source['name']} SET author_raw = NULL WHERE regexp_matches(author_raw, '[0-9]')"
+	count = db.execute(sql).fetchall()[0][0]
+	if count: mesologger.info(f"Discarded {count:,} malformed authorships in {source['name']}")
+
 # Normalize taxon ranks and optional status flags into canonical canopy values
 # Rank normalization follows ICN rank hierarchy and includes practical source-specific aliases.
 # Cultivar/grex handling follows ICNCP guidance where source datasets provide those concepts.

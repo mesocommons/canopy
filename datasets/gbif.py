@@ -11,7 +11,7 @@ from ..utils.filehandlers import fetch, get_file
 from ..utils.log import mesologger
 from ..utils.s3 import storage
 from ..utils.state import get_source_state
-from ..utils.queries import build_rank_and_status, coldp_vernacular, find_hybrids, name_cleanup, validate, write_to_disc
+from ..utils.queries import author_cleanup, build_rank_and_status, coldp_vernacular, find_hybrids, name_cleanup, validate, write_to_disc
 from .col import add_coldp_identifiers, add_coldp_distributions, coldp_references, coldp_citation, coldp_dataset_key
 
 # Select the rolling GBIF checklist, not the release advertised by the registry
@@ -138,9 +138,10 @@ def process_gbif(source: dict):
 		add_coldp_identifiers(db, 'gbif')
 		# Read the same reference fields as curated Base
 		refs = coldp_references(archive, db)
-		# Prefer the issue year, then the combination year, then a year at the end of the title
+		# Prefer an explicit publication date over the issue year
 		db.execute(r"""
 			UPDATE gbif SET year = coalesce(
+				r.pub_year,
 				CASE WHEN flatten(r.issued."date-parts")[1] >= 0 THEN flatten(r.issued."date-parts")[1] END,
 				gbif.year, NULLIF(regexp_extract(r.title, '\(([0-9]{4})\)\s*$', 1), '')::USMALLINT)
 			FROM refs r WHERE ref_id = r.id;
@@ -151,6 +152,8 @@ def process_gbif(source: dict):
 		find_hybrids(db, source)
 		# Apply the shared spelling rules only to the matching field
 		name_cleanup(db, source)
+		# Keep publication years out of the authorship vote
+		author_cleanup(db, source)
 		# Preserve raw status alongside the common acceptance flags
 		build_rank_and_status(db, source)
 		# Require a unique, nonempty source graph before joining occurrence identifiers

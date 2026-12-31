@@ -119,8 +119,6 @@ def process_wikidata(source: Dict):
 				jclaims.P105[1].mainsnak.datavalue.value->>'$.id' AS rank_id,
 				-- P171 parent taxon as Q-ID
 				jclaims.P171[1].mainsnak.datavalue.value->>'$.id' AS parent_raw,
-				-- P574 year nested in P225 qualifiers, ~9% populated. JSON 0-indexed
-				REPLACE(jclaims.P225[1].qualifiers.P574[0].datavalue.value->>'$.time', '+', '') AS year_raw,
 				-- P405 author as Q-ID nested in P225 qualifiers, 74% populated
 				jclaims.P225[1].qualifiers.P405[0].datavalue.value->>'$.id' AS qauthor,
 				-- P687 BHL page ID from P225 references, <1% populated
@@ -183,22 +181,17 @@ def process_wikidata(source: Dict):
 				-- P13162 illustration, <1% populated
 				jclaims.P13162[1].mainsnak.datavalue->>'$.value' AS illustration,
 				-- Wikimedia Commons: P373 category or P935 gallery, 8% populated
-			 	COALESCE(jclaims.P373[1].mainsnak.datavalue->>'$.value',jclaims.P935[1].mainsnak.datavalue->>'$.value') AS wikicommons
+				COALESCE(jclaims.P373[1].mainsnak.datavalue->>'$.value',jclaims.P935[1].mainsnak.datavalue->>'$.value') AS wikicommons,
+				-- P574 precision 9 means a known year even when the month and day are 00
+				CASE WHEN TRY_CAST(jclaims.P225[1].qualifiers.P574[0].datavalue.value->>'$.precision' AS UTINYINT) >= 9 THEN
+					TRY_CAST(split_part(jclaims.P225[1].qualifiers.P574[0].datavalue.value->>'$.time', '-', 1) AS USMALLINT)
+				END AS year
 			FROM wikidata_parsed;
 		""")
 		# Log
 		mesologger.info(f"Loaded {db.execute('SELECT COUNT(*) FROM ' + source['name']).fetchone()[0]:,} plants & fungi from { source['name'] }")
-		# Parse year_raw ISO timestamp to USMALLINT, strict validation to reject malformed dates
-		# Only ~9% populated — many Wikidata taxa lack P574 year qualifier on P225
-		db.execute(f"""
-			ALTER TABLE wikidata ADD COLUMN IF NOT EXISTS year USMALLINT;
-    		UPDATE wikidata SET year = CAST(DATE_PART('year', CAST(year_raw AS TIMESTAMP)) AS USMALLINT)
-			WHERE year_raw ~ '^\\d{{4}}-\\d{{2}}-\\d{{2}}T\\d{{2}}:\\d{{2}}:\\d{{2}}Z$'
-			AND SUBSTR(year_raw, 6, 2) BETWEEN '01' AND '12'
-			AND SUBSTR(year_raw, 9, 2) BETWEEN '01' AND '31';
-			ALTER TABLE wikidata DROP COLUMN year_raw;
-		""")
-		mesologger.info(f"Extracted {db.execute('SELECT COUNT(*) FROM ' + source['name']  + ' WHERE year IS NOT NULL;').fetchone()[0]:,} proper years from { source['name'] }")
+		# Fuse applies its year range to all authorities before voting
+		mesologger.info(f"Extracted {db.execute('SELECT COUNT(year) FROM wikidata').fetchone()[0]:,} publication years from {source['name']}")
 		# Add sitelinks & pagecount - 100% have pages, 14% have wikispecies, 8% wikicommons
 		db.execute(f"""
 			ALTER TABLE wikidata ADD COLUMN IF NOT EXISTS wikipedia_pages MAP(VARCHAR, VARCHAR);

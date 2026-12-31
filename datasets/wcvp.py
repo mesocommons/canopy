@@ -83,13 +83,18 @@ def process_wcvp(source: dict):
 				END AS hybrid_type,
 				hybrid_formula,
 			 	parent_plant_name_id AS parent_raw,
-				-- primary_author preferred over taxon_authors for cleaner consensus
-				trim(primary_author) as author_raw,
+				-- Keep the basionym author alongside the combining author for consensus
+				trim(taxon_authors) AS author_raw,
 				-- Accepted ~429k, Synonym ~871k, problematic ~87k, Unplaced ~40k
 			 	taxon_status AS status_raw,
 				-- place_of_publication, extracted but not fused currently
 			 	substring(place_of_publication,1,120) AS publication_short,
-				CAST(NULLIF(regexp_extract(first_published, '\\d{{4}}', 0),'') AS USMALLINT) AS year,
+				-- Prefer the explicit publication year in dates such as (1871 publ. 1872)
+				COALESCE(
+					NULLIF(regexp_extract(first_published, '\\bpubl?\\.?\\s*(\\d{{4}})\\b', 1), ''),
+					-- Otherwise keep the first year, including the start of a range
+					NULLIF(regexp_extract(first_published, '\\d{{4}}', 0), '')
+				)::USMALLINT AS year,
 				-- ~30% reviewed
 			 	(reviewed = 'Y') AS reviewed,
 				-- cross-links to IPNI/POWO, ~90% populated

@@ -26,7 +26,7 @@ from ..utils.state import get_source_state, update_source_state
 
 # DB
 import duckdb
-from ..utils.queries import publication_filter, name_cleanup, find_hybrids, build_rank_and_status, validate, write_to_disc, coldp_vernacular
+from ..utils.queries import publication_filter, name_cleanup, author_cleanup, find_hybrids, build_rank_and_status, validate, write_to_disc, coldp_vernacular
 
 # Import shared WGSRPD lookup mapping from canopy config schema
 from ..config.schema import WGSRPDLOOKUP
@@ -139,8 +139,9 @@ def process_col(source: dict):
 			ALTER TABLE col ADD COLUMN publication_short VARCHAR;
 			ALTER TABLE col ADD COLUMN bhl_title UINTEGER;
 			UPDATE col SET
-				-- issued.date-parts -> year, preferred over combinationAuthorshipYear
+				-- Prefer an explicit publication date over the issue year
 			 	year = COALESCE(
+					r.pub_year,
 		 			CASE WHEN NOT signbit(flatten(r.issued."date-parts")[1]) THEN flatten(r.issued."date-parts")[1] ELSE NULL END,
 		 			col.year,
 		 			-- strict title fallback -> trailing parenthesized year only, e.g. "... (1957)"
@@ -160,6 +161,8 @@ def process_col(source: dict):
 		find_hybrids(db, source)
 		# Normalize scientific names for matching across checklists
 		name_cleanup(db, source)
+		# Keep publication years out of the authorship vote
+		author_cleanup(db, source)
 		# Translate Base ranks and statuses into the values used by fuse
 		build_rank_and_status(db, source)
 		# Report malformed names in the final projection
@@ -372,7 +375,13 @@ def coldp_references(archive, db):
 	return db.read_json(archive.open(filename), columns={
 		'id': 'VARCHAR', 'issued': 'STRUCT("date-parts" BIGINT[][], literal VARCHAR)',
 		'title': 'VARCHAR', 'container-title': 'VARCHAR', 'DOI': 'VARCHAR',
-	})
+	}).project(r"""
+		*,
+		-- In citations such as (1891 publ. 1892), the second year is the publication year
+		list_distinct(regexp_extract_all(title, '\bpubl?\.?\s*([0-9]{4})\b', 1)) AS pub_years,
+		-- Keep the existing date fallback when a title cites different publication years
+		CASE WHEN len(pub_years) = 1 THEN pub_years[1]::USMALLINT END AS pub_year
+	""")
 
 # Identify the exact Base release behind the rolling archive URL
 async def col_download_metadata(session, path):
