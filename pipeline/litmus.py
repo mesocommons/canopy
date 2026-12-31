@@ -91,21 +91,25 @@ checks = [
 		'none',
 		'Historically missing taxa no longer present as accepted rows salvia rosmarinus or vaccinium vitisidaea'
 	),
-	# Guard high-visibility Wikipedia linkage for common species pages.
+	# Guard Wikipedia links for prominent taxa.
 	# Query by scientific names only and require an accepted row with a page slug.
 	# This catches regressions where name linkage exists but page output is blank.
 	(
 		'wikipedia_sentinels_present_for_common_species',
 		"""
 		-- Return sentinel taxa that lack accepted Wikipedia page linkage.
-		WITH expected(name_consensus) AS (VALUES ('malus domestica'), ('leontopodium nivale'), ('vaccinium myrtillus'))
+		WITH expected(name_consensus) AS (VALUES
+			('malus domestica'), ('leontopodium nivale'), ('vaccinium myrtillus'),
+			-- Tropicos misclassified these fungi as plants, blocking Wikipedia links at species and phylum level.
+			('boletus edulis'), ('cantharellus cibarius'), ('pleurotus ostreatus'), ('ascomycota')
+		)
 		SELECT e.name_consensus
 		FROM expected e
 		LEFT JOIN meso m ON m.name_consensus = e.name_consensus AND m.accepted
 		WHERE m.name_consensus IS NULL OR m.wikipedia_page IS NULL OR TRIM(m.wikipedia_page) = ''
 		""",
 		'none',
-		'Wikipedia page sentinel missing for malus domestica leontopodium nivale or vaccinium myrtillus'
+		'Wikipedia page sentinel missing for major taxons'
 	),
 	# Lock parent-canonical sentinels that previously drifted between duplicate genus rows.
 	# These exact accepted genus rows have strong multi-authority support and high child counts.
@@ -134,7 +138,15 @@ checks = [
 		SELECT e.name_consensus, e.id_meso, m.wikidata_id, m.gbif_id, m.col_id, m.inaturalist_id, m.wcvp_id, m.powo_id, m.wfo_id
 		FROM expected e
 		LEFT JOIN meso m ON m.id_meso = e.id_meso
-		WHERE m.id_meso IS NULL OR NOT m.accepted OR m.name_consensus != e.name_consensus OR m.wikidata_id != e.wikidata_id OR m.gbif_id != e.gbif_id OR m.col_id != e.col_id OR m.inaturalist_id != e.inaturalist_id OR m.wcvp_id != e.wcvp_id OR m.powo_id != e.powo_id OR m.wfo_id != e.wfo_id
+		WHERE m.id_meso IS NULL OR NOT m.accepted
+			OR m.name_consensus IS DISTINCT FROM e.name_consensus
+			OR m.wikidata_id IS DISTINCT FROM e.wikidata_id
+			OR m.gbif_id IS DISTINCT FROM e.gbif_id
+			OR m.col_id IS DISTINCT FROM e.col_id
+			OR m.inaturalist_id IS DISTINCT FROM e.inaturalist_id
+			OR m.wcvp_id IS DISTINCT FROM e.wcvp_id
+			OR m.powo_id IS DISTINCT FROM e.powo_id
+			OR m.wfo_id IS DISTINCT FROM e.wfo_id
 		""",
 		'none',
 		'Wikidata exact-name ID sentinel missing unaccepted or cross-source IDs changed'

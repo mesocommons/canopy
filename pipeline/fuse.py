@@ -398,20 +398,32 @@ def add_ids(results: dict, db: duckdb.DuckDBPyConnection):
 	db.execute(f"""
 		CREATE TEMP TABLE wikidata_lookup AS
 		WITH links AS ({' UNION ALL '.join(kingdom_links)}),
-		-- Keep conflicting links distinct from missing evidence
+		-- Count kingdom votes from the authorities linked to each Wikidata entity
+		-- Use a majority because a single incorrect label blocked valid matches when Tropicos classified fungi as plants
+		-- TODO: Check whether the Tropicos, WFO and MycoBank processors can identify unreliable kingdom labels upstream
 		linked AS (
-			SELECT id_raw, min(kingdom) AS first_kingdom, max(kingdom) AS last_kingdom FROM links GROUP BY id_raw
+			SELECT id_raw, countif(kingdom = 'fungi') AS fungi, countif(kingdom = 'plantae') AS plants
+			FROM links GROUP BY id_raw
 		),
 		-- A name alone can only identify a kingdom if no homonym exists in the backbone
 		names AS (
 			SELECT name_clean, min(kingdom) AS kingdom FROM meso GROUP BY name_clean HAVING min(kingdom) = max(kingdom)
 		)
 		SELECT w.id_raw, w.name_clean, w.page_count, {', '.join(f'w.{a}_id' for a in wikidata_authorities)},
-			COALESCE(l.first_kingdom, n.kingdom) AS kingdom
-		FROM wikidata w LEFT JOIN linked l USING (id_raw) LEFT JOIN names n USING (name_clean)
-		-- Never let a name match override conflicting source kingdoms
-		WHERE l.first_kingdom IS NOT DISTINCT FROM l.last_kingdom;
+			-- Use the name only when no authority voted. Leave tied votes unresolved.
+			CASE WHEN l.id_raw IS NULL THEN n.kingdom
+				WHEN l.fungi > l.plants THEN 'fungi'
+				WHEN l.plants > l.fungi THEN 'plantae'
+			END AS kingdom,
+			-- Report only entities with votes for both kingdoms
+			l.fungi > 0 AND l.plants > 0 AS disputed
+		FROM wikidata w LEFT JOIN linked l USING (id_raw) LEFT JOIN names n USING (name_clean);
 	""")
+	# Count conflicts before one Wikidata entity can match multiple backbone rows
+	resolved, unresolved = db.execute("""
+		SELECT countif(kingdom IS NOT NULL), countif(kingdom IS NULL) FROM wikidata_lookup WHERE disputed
+	""").fetchone()
+	mesologger.info(f"Wikidata kingdom conflicts: {resolved:,} resolved by majority, {unresolved:,} unresolved ties")
 	# Do this in batches to avoid ORs
 	for source in core_authorities:
 		id = f"{source}_id"
