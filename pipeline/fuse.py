@@ -577,8 +577,8 @@ def create_hashes(results: dict, db: duckdb.DuckDBPyConnection):
 			CREATE TEMP TABLE deduped AS SELECT
 				id_meso,
 				FIRST(source ORDER BY non_null_count DESC, authority_count DESC) AS source,
-				-- Keep the preferred row's core IDs for enrichment.
-				{', '.join([f'FIRST({id}_id ORDER BY non_null_count DESC, authority_count DESC) AS {id}_id' for id in core_authorities])},
+				-- Fill missing core IDs from the highest-ranked duplicate that has each ID before enrichment and voting.
+				{', '.join([f'ANY_VALUE({id}_id ORDER BY non_null_count DESC, authority_count DESC) AS {id}_id' for id in core_authorities])},
 				-- Votes  
 				{', '.join([f'FIRST({consensus} ORDER BY non_null_count DESC, authority_count DESC) AS {consensus}' for consensus in votes_held])},
 				-- Kingdom
@@ -1095,8 +1095,8 @@ def dedupe_names(results: dict, db: duckdb.DuckDBPyConnection, rerun: bool = Fal
 		""").show(max_rows=100)
 	# Pick row to use
 	db.execute(f"""
-		-- Create duplicate table 
-		CREATE TEMP TABLE dupes AS SELECT *, len(accepted_by) AS acceptance_count, len(considered_synonym) AS synonym_count FROM meso WHERE dedupe;
+		-- Count a missing list as zero objections so it ranks ahead of any synonym vote.
+		CREATE TEMP TABLE dupes AS SELECT *, len(accepted_by) AS acceptance_count, COALESCE(len(considered_synonym), 0) AS synonym_count FROM meso WHERE dedupe;
 		-- Grab the row with the most items in accepted_by, least considered being a synonym, or earliest year
 		CREATE TEMP TABLE preferred_rows AS SELECT id_meso FROM dupes d
 		WHERE d.id_meso IN (SELECT id_meso FROM dupes d2 WHERE d2.name_consensus = d.name_consensus 

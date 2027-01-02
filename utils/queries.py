@@ -197,7 +197,7 @@ def build_rank_and_status(db: duckdb.DuckDBPyConnection, source: dict):
             WHEN l.rank_raw_lower IN ('subspecies', 'subsp.', 'subspec.', 'ssp.','nothosubsp.','subspecioid','subspecies (plantae)','subsubsp.') THEN 'subspecies'
             -- * only happens once in IPNI, https://www.ipni.org/n/1007308-2 vs https://www.worldfloraonline.org/taxon/wfo-1200066315
             -- Including cultivated, provisional and asexual vars
-            WHEN l.rank_raw_lower IN ('variety', 'var.', 'nothovar.','convariety','convar.','agamovar.','prol.', 'proles','provar.','[beta].','*','infrahybrid','hybrid','pseudovar.','var','varietas') THEN 'variety'
+            WHEN l.rank_raw_lower IN ('variety', 'var.', 'nothovar.','convariety','convar.','convar','agamovar.','prol.', 'prole', 'proles','provar.','[beta].','*','infrahybrid','hybrid','pseudovar.','var','varietas') THEN 'variety'
             -- Only 2 subsubvar and one subforma in all of IPNI
             -- Including lineages and races
             WHEN l.rank_raw_lower IN ('subvariety', 'subvar.','subsubvar.','stirps','linea','subhybr.','subproles','race') THEN 'subvariety'
